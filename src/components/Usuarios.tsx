@@ -1,16 +1,27 @@
 import React, { useState, useEffect } from "react";
 import { Client, ServiceOrder, Almoxarifado, ServiceCategory } from "../types";
-import { User, Search, Plus, Phone, Mail, FileText, Trash2, Edit2, MapPin, X, HelpCircle, Check, Briefcase, Database, Sparkles, ShieldCheck, ShoppingBag, Clock, Send, List, LayoutGrid } from "lucide-react";
+import { User, Search, Plus, Phone, Mail, FileText, Trash2, Edit2, MapPin, X, HelpCircle, Check, Briefcase, Database, Sparkles, ShieldCheck, ShoppingBag, Clock, Send, List, LayoutGrid, AlertTriangle, Lock, ShieldAlert } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import AddressValidationWidget from "./AddressValidationWidget";
 import UserProposalEditalModal from "./UserProposalEditalModal";
+import { partitionClientServiceOrders } from "../utils/userDeletionValidation";
+
+export type DeleteUserOutcome =
+  | void
+  | boolean
+  | {
+      deleted: boolean;
+      blocked?: boolean;
+      message?: string;
+      activeOrders?: ServiceOrder[];
+    };
 
 interface UsuariosProps {
   clients: Client[];
   orders: ServiceOrder[];
   onAddClient: (client: Client) => void | Promise<void>;
   onUpdateClient: (client: Client) => void | Promise<void>;
-  onDeleteClient: (id: string) => void | Promise<void>;
+  onDeleteClient: (id: string) => DeleteUserOutcome | Promise<DeleteUserOutcome>;
   almoxarifados?: Almoxarifado[];
   categories?: ServiceCategory[];
   globalSearchTerm?: string;
@@ -95,6 +106,39 @@ export default function Usuarios({
   };
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [isDeletingUser, setIsDeletingUser] = useState(false);
+  const [deletionWarning, setDeletionWarning] = useState<{
+    userName: string;
+    message: string;
+    activeOrders: ServiceOrder[];
+    targetClient?: Client;
+  } | null>(null);
+  const [deleteModalState, setDeleteModalState] = useState<
+    | {
+        mode: "single";
+        client: Client;
+        activeOrders: ServiceOrder[];
+        inactiveOrders: ServiceOrder[];
+        serverBlockMessage?: string | null;
+      }
+    | {
+        mode: "batch";
+        blockedEntries: Array<{ client: Client; activeOrders: ServiceOrder[] }>;
+        eligibleClients: Client[];
+      }
+    | null
+  >(null);
+
+  const friendlyOrderStatus = (status?: string) => {
+    const map: Record<string, string> = {
+      aberto: "Aberto",
+      em_progresso: "Em Progresso",
+      aguardando: "Aguardando Material",
+      concluido: "Concluído",
+      cancelado: "Cancelado",
+    };
+    return map[(status || "").toLowerCase()] || status || "Pendente";
+  };
 
   const handleToggleSelect = (id: string) => {
     setSelectedIds(prev =>
@@ -110,11 +154,104 @@ export default function Usuarios({
     }
   };
 
+  const openSingleDeleteDialog = (client: Client) => {
+    const history = getClientOSHistory(client.id);
+    const { activeOrders, inactiveOrders } = partitionClientServiceOrders(history);
+    if (activeOrders.length > 0) {
+      setDeletionWarning({
+        userName: client.name,
+        message: `Não é possível excluir "${client.name}" porque existem ${activeOrders.length} ordem(ns) de serviço pendente(s) vinculada(s).`,
+        activeOrders,
+        targetClient: client,
+      });
+    }
+    setDeleteModalState({
+      mode: "single",
+      client,
+      activeOrders,
+      inactiveOrders,
+      serverBlockMessage: null,
+    });
+  };
+
   const handleBatchDelete = () => {
     if (selectedIds.length === 0) return;
-    if (confirm(`Tem certeza que deseja remover os ${selectedIds.length} usuários selecionados?`)) {
-      selectedIds.forEach(id => onDeleteClient(id));
-      setSelectedIds([]);
+    const selectedClients = clients.filter(c => selectedIds.includes(c.id));
+    const blockedEntries: Array<{ client: Client; activeOrders: ServiceOrder[] }> = [];
+    const eligibleClients: Client[] = [];
+
+    for (const c of selectedClients) {
+      const { activeOrders } = partitionClientServiceOrders(getClientOSHistory(c.id));
+      if (activeOrders.length > 0) {
+        blockedEntries.push({ client: c, activeOrders });
+      } else {
+        eligibleClients.push(c);
+      }
+    }
+
+    if (blockedEntries.length > 0) {
+      setDeletionWarning({
+        userName: blockedEntries.map(b => b.client.name).join(", "),
+        message: `${blockedEntries.length} usuário(s) selecionado(s) possui(em) ordens de serviço pendentes e tiveram a exclusão bloqueada.`,
+        activeOrders: blockedEntries.flatMap(b => b.activeOrders),
+        targetClient: blockedEntries[0]?.client,
+      });
+    }
+
+    setDeleteModalState({
+      mode: "batch",
+      blockedEntries,
+      eligibleClients,
+    });
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteModalState || isDeletingUser) return;
+    setIsDeletingUser(true);
+    try {
+      if (deleteModalState.mode === "single") {
+        if (deleteModalState.activeOrders.length > 0) return;
+        const outcome = await onDeleteClient(deleteModalState.client.id);
+        if (outcome && typeof outcome === "object" && outcome.blocked) {
+          const blockedOrders = outcome.activeOrders || [];
+          const msg = outcome.message || `Exclusão bloqueada por dependências ativas para "${deleteModalState.client.name}".`;
+          setDeletionWarning({
+            userName: deleteModalState.client.name,
+            message: msg,
+            activeOrders: blockedOrders,
+            targetClient: deleteModalState.client,
+          });
+          setDeleteModalState({
+            ...deleteModalState,
+            activeOrders: blockedOrders.length > 0 ? blockedOrders : deleteModalState.activeOrders,
+            serverBlockMessage: msg,
+          });
+          return;
+        }
+        setDeletionWarning(prev => (prev?.targetClient?.id === deleteModalState.client.id ? null : prev));
+        setDeleteModalState(null);
+      } else {
+        if (deleteModalState.eligibleClients.length === 0) return;
+        const blockedFromServer: Array<{ client: Client; activeOrders: ServiceOrder[] }> = [...deleteModalState.blockedEntries];
+        for (const c of deleteModalState.eligibleClients) {
+          const outcome = await onDeleteClient(c.id);
+          if (outcome && typeof outcome === "object" && outcome.blocked) {
+            blockedFromServer.push({ client: c, activeOrders: outcome.activeOrders || [] });
+          }
+        }
+        setSelectedIds([]);
+        if (blockedFromServer.length > 0) {
+          setDeletionWarning({
+            userName: blockedFromServer.map(b => b.client.name).join(", "),
+            message: `${blockedFromServer.length} usuário(s) possui(em) ordens pendentes/ativas e não pôde(ram) ser excluído(s).`,
+            activeOrders: blockedFromServer.flatMap(b => b.activeOrders),
+            targetClient: blockedFromServer[0]?.client,
+          });
+        }
+        setDeleteModalState(null);
+      }
+    } finally {
+      setIsDeletingUser(false);
     }
   };
 
@@ -335,6 +472,71 @@ export default function Usuarios({
         </button>
       </div>
 
+      {/* Alerta Visual de Bloqueio por Integridade Referencial */}
+      {deletionWarning && (
+        <div
+          role="alert"
+          className="bg-rose-50 dark:bg-rose-950/40 border-2 border-rose-300 dark:border-rose-800 rounded-2xl p-4 sm:p-5 text-rose-950 dark:text-rose-100 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-left"
+        >
+          <div className="flex items-start gap-3">
+            <div className="p-2.5 bg-rose-600 text-white rounded-xl shrink-0 shadow-sm">
+              <ShieldAlert className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="bg-rose-200 dark:bg-rose-900 text-rose-900 dark:text-rose-200 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full">
+                  Exclusão Bloqueada • Integridade Referencial
+                </span>
+                <span className="text-xs font-bold text-rose-800 dark:text-rose-300">
+                  {deletionWarning.userName}
+                </span>
+              </div>
+              <p className="font-bold text-sm mt-1 text-rose-950 dark:text-rose-100">
+                {deletionWarning.message}
+              </p>
+              {deletionWarning.activeOrders.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mt-2">
+                  {deletionWarning.activeOrders.slice(0, 4).map((os) => (
+                    <span
+                      key={os.id}
+                      className="inline-flex items-center gap-1 bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 px-2 py-0.5 rounded-lg text-[11px] font-semibold text-rose-800 dark:text-rose-200"
+                    >
+                      <Lock className="w-3 h-3 text-rose-500" />
+                      #{os.id} — {os.title} ({friendlyOrderStatus(os.status)})
+                    </span>
+                  ))}
+                  {deletionWarning.activeOrders.length > 4 && (
+                    <span className="text-[11px] font-bold text-rose-700 dark:text-rose-300 self-center">
+                      +{deletionWarning.activeOrders.length - 4} outra(s)
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+            {deletionWarning.targetClient && (
+              <button
+                type="button"
+                onClick={() => setSelectedClient(deletionWarning.targetClient!)}
+                className="bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs uppercase tracking-wider py-2 px-3.5 rounded-xl shadow-xs transition-all cursor-pointer"
+              >
+                Ver OS Pendentes
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setDeletionWarning(null)}
+              className="p-2 text-rose-600 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/50 rounded-xl transition-colors cursor-pointer"
+              title="Fechar aviso"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Banner de Usuários Pendentes de Autorização */}
       {pendingCount > 0 && (
         <div className="bg-amber-500/10 border-2 border-amber-400/60 rounded-2xl p-4 sm:p-5 text-amber-950 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 text-left">
@@ -517,6 +719,8 @@ export default function Usuarios({
           {filteredClients.length > 0 ? (
             filteredClients.map((client, index) => {
               const history = getClientOSHistory(client.id);
+              const { activeOrders } = partitionClientServiceOrders(history);
+              const hasActiveDependencies = activeOrders.length > 0;
               const ut = client.userType || "requisitante";
               const isSelected = selectedIds.includes(client.id);
               return (
@@ -581,16 +785,21 @@ export default function Usuarios({
                           <Edit2 className="w-4 h-4" />
                         </button>
                         <button 
-                          onClick={() => {
-                            const profileName = ut === "admin" ? "administrador" : ut === "gestor" ? "gestor" : ut === "gestor_servicos" ? "gestor de serviços" : "requisitante";
-                            if(confirm(`Tem certeza que deseja remover este ${profileName}? Se houver ordens de serviço vinculadas, elas ficarão sem requisitante associado.`)) {
-                              onDeleteClient(client.id);
-                            }
-                          }}
-                          className="p-1.5 hover:bg-red-50 rounded-lg text-slate-500 hover:text-red-600 transition-colors"
-                          title="Deletar cadastro"
+                          type="button"
+                          onClick={() => openSingleDeleteDialog(client)}
+                          aria-disabled={hasActiveDependencies}
+                          className={`p-1.5 rounded-lg transition-colors flex items-center gap-1 ${
+                            hasActiveDependencies
+                              ? "bg-rose-50 text-rose-500 border border-rose-200 hover:bg-rose-100 cursor-not-allowed"
+                              : "hover:bg-red-50 text-slate-500 hover:text-red-600 cursor-pointer"
+                          }`}
+                          title={
+                            hasActiveDependencies
+                              ? `Exclusão bloqueada: ${activeOrders.length} ordem(ns) de serviço pendente(s)`
+                              : "Deletar cadastro"
+                          }
                         >
-                          <Trash2 className="w-4 h-4" />
+                          {hasActiveDependencies ? <Lock className="w-4 h-4" /> : <Trash2 className="w-4 h-4" />}
                         </button>
                       </div>
                     </div>
@@ -674,9 +883,20 @@ export default function Usuarios({
                   </div>
 
                   <div className="flex items-center justify-between mt-5 pt-3 border-t border-slate-50 gap-2 flex-wrap">
-                    <div className="flex items-center gap-1.5 bg-emerald-50 text-emerald-700 px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase transition-all">
-                      <Briefcase className="w-3 h-3" />
-                      <span>{history.length} {history.length === 1 ? "Serviço" : "Serviços"}</span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <div className="flex items-center gap-1.5 bg-emerald-50 text-emerald-700 px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase transition-all">
+                        <Briefcase className="w-3 h-3" />
+                        <span>{history.length} {history.length === 1 ? "Serviço" : "Serviços"}</span>
+                      </div>
+                      {hasActiveDependencies && (
+                        <div
+                          className="flex items-center gap-1 bg-rose-50 text-rose-700 border border-rose-200 px-2 py-1 rounded-lg text-[10px] font-bold uppercase"
+                          title="Este usuário possui ordens pendentes/ativas e não pode ser excluído"
+                        >
+                          <Lock className="w-3 h-3" />
+                          <span>{activeOrders.length} {activeOrders.length === 1 ? "OS Pendente" : "OS Pendentes"}</span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1.5">
@@ -716,6 +936,8 @@ export default function Usuarios({
             {filteredClients.length > 0 ? (
               filteredClients.map((client) => {
                 const history = getClientOSHistory(client.id);
+                const { activeOrders } = partitionClientServiceOrders(history);
+                const hasActiveDependencies = activeOrders.length > 0;
                 const ut = client.userType || "requisitante";
                 const isSelected = selectedIds.includes(client.id);
                 return (
@@ -778,6 +1000,16 @@ export default function Usuarios({
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0 self-end md:self-center">
+                      {hasActiveDependencies && (
+                        <span
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[10px] font-bold uppercase"
+                          title="Exclusão bloqueada enquanto houver ordens pendentes/ativas"
+                        >
+                          <Lock className="w-3 h-3" />
+                          {activeOrders.length} Pendente(s)
+                        </span>
+                      )}
+
                       <button
                         onClick={() => setSelectedClient(client)}
                         className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 font-bold text-xs hover:bg-slate-100 dark:hover:bg-slate-800 transition-all cursor-pointer shadow-2xs"
@@ -794,16 +1026,21 @@ export default function Usuarios({
                       </button>
 
                       <button
-                        onClick={() => {
-                          const profileName = ut === "admin" ? "administrador" : ut === "gestor" ? "gestor" : ut === "gestor_servicos" ? "gestor de serviços" : "requisitante";
-                          if(confirm(`Tem certeza que deseja remover este ${profileName}?`)) {
-                            onDeleteClient(client.id);
-                          }
-                        }}
-                        className="p-2 rounded-xl text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-all cursor-pointer"
-                        title="Deletar"
+                        type="button"
+                        onClick={() => openSingleDeleteDialog(client)}
+                        aria-disabled={hasActiveDependencies}
+                        className={`p-2 rounded-xl transition-all ${
+                          hasActiveDependencies
+                            ? "bg-rose-50 dark:bg-rose-950/50 text-rose-500 dark:text-rose-400 border border-rose-200 dark:border-rose-800 hover:bg-rose-100 cursor-not-allowed"
+                            : "text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 cursor-pointer"
+                        }`}
+                        title={
+                          hasActiveDependencies
+                            ? `Exclusão bloqueada: ${activeOrders.length} ordem(ns) de serviço pendente(s)`
+                            : "Deletar"
+                        }
                       >
-                        <Trash2 className="w-4 h-4" />
+                        {hasActiveDependencies ? <Lock className="w-4 h-4" /> : <Trash2 className="w-4 h-4" />}
                       </button>
                     </div>
                   </div>
@@ -1270,6 +1507,221 @@ export default function Usuarios({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Integridade Referencial / Confirmação de Exclusão */}
+      {deleteModalState && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden text-left">
+            {deleteModalState.mode === "single" ? (
+              deleteModalState.activeOrders.length > 0 || deleteModalState.serverBlockMessage ? (
+                <>
+                  <div className="px-6 py-4 bg-rose-600 text-white flex items-center justify-between">
+                    <div className="flex items-center gap-2.5">
+                      <ShieldAlert className="w-5 h-5 shrink-0" />
+                      <h3 className="font-extrabold text-base">Exclusão Bloqueada por Dependências</h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteModalState(null)}
+                      className="p-1.5 hover:bg-rose-500 rounded-lg transition-colors cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="p-6 space-y-4">
+                    <div className="p-3.5 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl text-sm text-rose-900 dark:text-rose-100 font-semibold leading-relaxed">
+                      {deleteModalState.serverBlockMessage ||
+                        `O usuário "${deleteModalState.client.name}" não pode ser excluído porque possui ${deleteModalState.activeOrders.length} ordem(ns) de serviço pendente(s) ou em andamento.`}
+                    </div>
+
+                    {deleteModalState.activeOrders.length > 0 && (
+                      <div className="space-y-2">
+                        <p className="text-xs font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                          Dependências Ativas Encontradas ({deleteModalState.activeOrders.length})
+                        </p>
+                        <div className="max-h-48 overflow-y-auto space-y-2 pr-1">
+                          {deleteModalState.activeOrders.map((os) => (
+                            <div
+                              key={os.id}
+                              className="p-3 rounded-xl border border-rose-200/80 dark:border-rose-900 bg-slate-50 dark:bg-slate-950 flex items-center justify-between gap-3"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-extrabold text-slate-800 dark:text-slate-100 truncate">
+                                  #{os.id} — {os.title}
+                                </p>
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                  {os.category}
+                                </p>
+                              </div>
+                              <span className="shrink-0 bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase">
+                                {friendlyOrderStatus(os.status)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <p className="text-xs text-slate-600 dark:text-slate-400 font-medium">
+                      Conclua, cancele ou reatribua todas as ordens de serviço pendentes acima antes de tentar excluir este cadastro.
+                    </p>
+                  </div>
+
+                  <div className="px-6 py-4 bg-slate-50 dark:bg-slate-950 border-t border-slate-100 dark:border-slate-800 flex items-center justify-end gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = deleteModalState.client;
+                        setDeleteModalState(null);
+                        setSelectedClient(target);
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs uppercase tracking-wider hover:bg-slate-100 dark:hover:bg-slate-800 transition-all cursor-pointer"
+                    >
+                      Ver Histórico de OS
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteModalState(null)}
+                      className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs uppercase tracking-wider transition-all cursor-pointer"
+                    >
+                      Entendido
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between">
+                    <div className="flex items-center gap-2.5">
+                      <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+                      <h3 className="font-extrabold text-base">Confirmar Exclusão de Usuário</h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setDeleteModalState(null)}
+                      className="p-1.5 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="p-6 space-y-3">
+                    <p className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                      Tem certeza que deseja excluir permanentemente o cadastro de{" "}
+                      <span className="font-extrabold">{deleteModalState.client.name}</span>?
+                    </p>
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                      {deleteModalState.inactiveOrders.length > 0
+                        ? `Nenhuma ordem pendente foi encontrada. As ${deleteModalState.inactiveOrders.length} ordem(ns) já concluída(s) ou cancelada(s) serão desvinculadas preservando o histórico.`
+                        : "Nenhuma ordem de serviço pendente vinculada foi encontrada para este usuário."}
+                    </p>
+                  </div>
+
+                  <div className="px-6 py-4 bg-slate-50 dark:bg-slate-950 border-t border-slate-100 dark:border-slate-800 flex items-center justify-end gap-2.5">
+                    <button
+                      type="button"
+                      disabled={isDeletingUser}
+                      onClick={() => setDeleteModalState(null)}
+                      className="px-4 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs uppercase tracking-wider hover:bg-slate-100 dark:hover:bg-slate-800 transition-all cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isDeletingUser}
+                      onClick={handleConfirmDelete}
+                      className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white font-bold text-xs uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {isDeletingUser ? "Excluindo..." : "Confirmar Exclusão"}
+                    </button>
+                  </div>
+                </>
+              )
+            ) : (
+              <>
+                <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between">
+                  <div className="flex items-center gap-2.5">
+                    {deleteModalState.blockedEntries.length > 0 ? (
+                      <ShieldAlert className="w-5 h-5 text-rose-400 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+                    )}
+                    <h3 className="font-extrabold text-base">
+                      {deleteModalState.eligibleClients.length === 0
+                        ? "Exclusão em Lote Bloqueada"
+                        : "Confirmar Exclusão em Lote"}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteModalState(null)}
+                    className="p-1.5 hover:bg-slate-800 rounded-lg transition-colors cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="p-6 space-y-4">
+                  {deleteModalState.blockedEntries.length > 0 && (
+                    <div className="p-3.5 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 rounded-xl space-y-2">
+                      <p className="text-xs font-extrabold uppercase text-rose-800 dark:text-rose-200 flex items-center gap-1.5">
+                        <Lock className="w-3.5 h-3.5" />
+                        Bloqueados por OS pendente ({deleteModalState.blockedEntries.length})
+                      </p>
+                      <ul className="space-y-1 text-xs text-rose-900 dark:text-rose-100 font-medium">
+                        {deleteModalState.blockedEntries.map(({ client, activeOrders }) => (
+                          <li key={client.id}>
+                            • <strong>{client.name}</strong> ({activeOrders.length} OS pendente(s))
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {deleteModalState.eligibleClients.length > 0 ? (
+                    <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                      {deleteModalState.eligibleClients.length} usuário(s) sem ordens pendentes será(ão) removido(s):{" "}
+                      <span className="font-extrabold">
+                        {deleteModalState.eligibleClients.map((c) => c.name).join(", ")}
+                      </span>
+                      .
+                    </p>
+                  ) : (
+                    <p className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                      Nenhum dos usuários selecionados pode ser excluído enquanto houver ordens de serviço pendentes vinculadas.
+                    </p>
+                  )}
+                </div>
+
+                <div className="px-6 py-4 bg-slate-50 dark:bg-slate-950 border-t border-slate-100 dark:border-slate-800 flex items-center justify-end gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isDeletingUser}
+                    onClick={() => setDeleteModalState(null)}
+                    className="px-4 py-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs uppercase tracking-wider hover:bg-slate-100 dark:hover:bg-slate-800 transition-all cursor-pointer"
+                  >
+                    {deleteModalState.eligibleClients.length === 0 ? "Fechar" : "Cancelar"}
+                  </button>
+                  {deleteModalState.eligibleClients.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isDeletingUser}
+                      onClick={handleConfirmDelete}
+                      className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white font-bold text-xs uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {isDeletingUser
+                        ? "Excluindo..."
+                        : `Excluir ${deleteModalState.eligibleClients.length} Usuário(s)`}
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

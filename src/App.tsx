@@ -28,6 +28,9 @@ import {
   fetchPostgresServiceCategories, 
   savePostgresServiceCategory, 
   deletePostgresServiceCategory,
+  fetchPostgresServiceOrders,
+  savePostgresServiceOrder,
+  deletePostgresServiceOrder,
   fetchUsuarios,
   createUsuario,
   updateUsuario,
@@ -35,6 +38,7 @@ import {
   ApiRequestError
 } from "./services/postgresService";
 import { validateCPFAlgorithm, validateCPFWithGemini, CpfValidationResult } from "./utils/cpfValidator";
+import { checkUserDeletionIntegrity, buildUserDeletionBlockedMessage } from "./utils/userDeletionValidation";
 
 import { 
   BarChart, Users, ClipboardList, Calendar, Sparkles, Wrench, Search,
@@ -1098,6 +1102,21 @@ export default function App() {
         }
       });
 
+    fetchPostgresServiceOrders(controller.signal)
+      .then((remoteOrders) => {
+        if (!controller.signal.aborted && Array.isArray(remoteOrders)) {
+          updateOrdersState(remoteOrders);
+        }
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        if (err instanceof ApiRequestError && (err.status === 401 || err.status === 403)) {
+          console.info("[PostgreSQL] Sincronização de ordens aguardando sessão autorizada; cache preservado.");
+        } else {
+          console.warn("[PostgreSQL] Falha ao sincronizar ordens de serviço; cache preservado.", err?.message || err);
+        }
+      });
+
     return () => controller.abort();
   }, [currentUser?.id, currentUser?.userType, currentUser?.email, currentUser?.document, currentUser?.googleUid]);
 
@@ -1720,34 +1739,91 @@ export default function App() {
     }
   };
 
-  const handleDeleteClient = async (id: string) => {
+  const handleDeleteUsuario = async (id: string): Promise<{
+    deleted: boolean;
+    blocked?: boolean;
+    message?: string;
+    activeOrders?: ServiceOrder[];
+  }> => {
     const client = clients.find(c => c.id === id);
+    const userName = client?.name || id;
+
+    // 1. Checagem local de integridade referencial: impede exclusão se houver ordens de serviço pendentes/ativas
+    const integrity = checkUserDeletionIntegrity<ServiceOrder>(id, userName, orders);
+    if (!integrity.canDelete) {
+      const blockedMessage = integrity.blockedMessage || buildUserDeletionBlockedMessage(userName, integrity.activeOrders.length);
+      console.warn(`[Integridade Referencial] Exclusão de "${userName}" bloqueada:`, blockedMessage);
+      toastError(blockedMessage, "Exclusão Bloqueada");
+      addSystemLog(
+        "Exclusão de Usuário Bloqueada",
+        `Tentativa de exclusão do usuário "${userName}" bloqueada: ${integrity.activeOrders.length} ordem(ns) de serviço pendente(s)/ativa(s) vinculada(s).`,
+        "requisitante"
+      );
+      return {
+        deleted: false,
+        blocked: true,
+        message: blockedMessage,
+        activeOrders: integrity.activeOrders,
+      };
+    }
+
     try {
-      // 1. Exclusão oficial na API protegida (PostgreSQL) com validação de integridade referencial
+      // 2. Exclusão oficial na API protegida (PostgreSQL) com validação transacional de integridade referencial
       await deleteUsuario(id);
 
-      // 2. Remoção de estado confirmada e espelhamento no cache de contingência
-      updateClientsState(clients.filter(c => c.id !== id));
-      
+      // 3. Remoção de estado confirmada e espelhamento no cache de contingência (seguro para exclusão em lote)
+      const privileged = ["admin", "gestor", "gestor_servicos"].includes(currentUser?.userType || "");
+      const clientCacheKey = privileged || !currentUser
+        ? "service_mgt_clients2"
+        : `service_mgt_clients2_user_${encodeURIComponent(currentUser.id)}`;
+      setClients((prev) => {
+        const next = prev.filter(c => c.id !== id);
+        localStorage.setItem(clientCacheKey, JSON.stringify(next));
+        return next;
+      });
+
+      setOrders((prev) => {
+        if (!prev.some(o => o.clientId === id)) return prev;
+        const next = prev.map(o => (o.clientId === id ? { ...o, clientId: "" } : o));
+        localStorage.setItem("service_mgt_orders2", JSON.stringify(next));
+        return next;
+      });
+
       if (client) {
-        const newProfs = professionals.filter(p => p.document !== client.document && p.id !== client.id);
-        updateProfessionalsState(newProfs);
+        setProfessionals((prev) => {
+          const next = prev.filter(p => p.document !== client.document && p.id !== client.id);
+          localStorage.setItem("service_mgt_professionals2", JSON.stringify(next));
+          return next;
+        });
       }
 
       addSystemLog(
         "Remoção de Requisitante",
-        `Requisitante "${client ? client.name : id}" removido do PostgreSQL com sucesso.`,
+        `Requisitante "${userName}" removido do PostgreSQL com sucesso.`,
         "requisitante"
       );
-      toastWarn(`Requisitante "${client ? client.name : id}" removido do sistema.`, "Cadastro Excluído");
+      toastWarn(`Requisitante "${userName}" removido do sistema.`, "Cadastro Excluído");
+      return { deleted: true };
     } catch (err: any) {
       console.error("Erro ao remover requisitante no PostgreSQL:", err);
+      const errorMessage = err?.message || "Erro ao remover usuário do banco de dados.";
+      const isDependencyBlock =
+        (err instanceof ApiRequestError && err.status === 400) ||
+        errorMessage.includes("ordem(ns) de serviço vinculada");
+
       toastError(
-        err.message || "Erro ao remover usuário do banco de dados.",
-        "Erro ao Excluir"
+        errorMessage,
+        isDependencyBlock ? "Exclusão Bloqueada" : "Erro ao Excluir"
       );
+      return {
+        deleted: false,
+        blocked: isDependencyBlock,
+        message: errorMessage,
+      };
     }
   };
+
+  const handleDeleteClient = handleDeleteUsuario;
 
   const triggerAutoNotificationsForNewOrder = async (order: ServiceOrder) => {
     const client = clients.find(c => c.id === order.clientId);
@@ -1929,8 +2005,23 @@ export default function App() {
   };
 
   // Order/Requisition Callback implementations
-  const handleAddOrder = (order: ServiceOrder) => {
-    updateOrdersState([order, ...orders]);
+  const handleAddOrder = async (order: ServiceOrder) => {
+    try {
+      await savePostgresServiceOrder(order);
+    } catch (err: any) {
+      console.error("Erro ao salvar nova OS no PostgreSQL:", err);
+      toastError(
+        `Falha ao registrar ordem de serviço no servidor: ${err.message || "Erro desconhecido"}.`,
+        "Erro de Persistência"
+      );
+      return;
+    }
+
+    setOrders((prev) => {
+      const next = [order, ...prev.filter(o => o.id !== order.id)];
+      localStorage.setItem("service_mgt_orders2", JSON.stringify(next));
+      return next;
+    });
     addSystemLog(
       "Abertura de Requisição",
       `Nova requisição #${order.id} ("${order.title}") cadastrada no sistema sob a categoria ${order.category}.`,
@@ -1954,9 +2045,24 @@ export default function App() {
     }
   };
 
-  const handleUpdateOrder = (updatedOrder: ServiceOrder) => {
+  const handleUpdateOrder = async (updatedOrder: ServiceOrder) => {
     const oldOrder = orders.find(o => o.id === updatedOrder.id);
-    updateOrdersState(orders.map(o => o.id === updatedOrder.id ? updatedOrder : o));
+    try {
+      await savePostgresServiceOrder(updatedOrder);
+    } catch (err: any) {
+      console.error("Erro ao atualizar OS no PostgreSQL:", err);
+      toastError(
+        `Falha ao atualizar ordem de serviço no servidor: ${err.message || "Erro desconhecido"}.`,
+        "Erro de Persistência"
+      );
+      return;
+    }
+
+    setOrders((prev) => {
+      const next = prev.map(o => o.id === updatedOrder.id ? updatedOrder : o);
+      localStorage.setItem("service_mgt_orders2", JSON.stringify(next));
+      return next;
+    });
 
     if (oldOrder) {
       if (oldOrder.status !== updatedOrder.status) {
@@ -2031,9 +2137,26 @@ export default function App() {
     }
   };
 
-  const handleDeleteOrder = (id: string) => {
+  const handleDeleteOrder = async (id: string) => {
     const order = orders.find(o => o.id === id);
-    updateOrdersState(orders.filter(o => o.id !== id));
+    try {
+      await deletePostgresServiceOrder(id);
+    } catch (err: any) {
+      if (!(err instanceof ApiRequestError && err.status === 404)) {
+        console.error("Erro ao remover ordem de serviço no PostgreSQL:", err);
+        toastError(
+          `Falha ao excluir ordem de serviço no servidor: ${err.message || "Erro desconhecido"}.`,
+          "Erro ao Excluir"
+        );
+        return;
+      }
+    }
+
+    setOrders((prev) => {
+      const next = prev.filter(o => o.id !== id);
+      localStorage.setItem("service_mgt_orders2", JSON.stringify(next));
+      return next;
+    });
     addSystemLog(
       "Remoção de Chamado",
       `A requisição de serviço #${id} ${order ? `("${order.title}")` : ""} foi removida permanentemente do banco de dados pelo gestor.`,
@@ -5472,7 +5595,7 @@ export default function App() {
                 orders={visibleOrders}
                 onAddClient={handleAddClient}
                 onUpdateClient={handleUpdateClient}
-                onDeleteClient={handleDeleteClient}
+                onDeleteClient={handleDeleteUsuario}
                 almoxarifados={almoxarifados}
                 categories={categories}
                 globalSearchTerm={globalSearchTerm}

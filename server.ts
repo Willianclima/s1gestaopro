@@ -11,13 +11,16 @@ import {
   getUsuarioById,
   upsertUsuario,
   deleteUsuario,
+  deleteUsuarioSafely,
   countServiceOrdersByClientId,
   getAllClients, 
   upsertClient, 
   getAllProfessionals,
   upsertProfessional,
   getAllServiceOrders, 
+  getServiceOrderById,
   upsertServiceOrder, 
+  deleteServiceOrder,
   getAllServiceCategories,
   upsertServiceCategory,
   getServiceCategoryById,
@@ -48,6 +51,7 @@ import {
 } from "./src/db/repository.ts";
 import argon2 from "argon2";
 import { validateCPFAlgorithm } from "./src/utils/cpfValidator.ts";
+import { buildUserDeletionBlockedMessage } from "./src/utils/userDeletionValidation.ts";
 import type { Client } from "./src/types.ts";
 import type { UsuarioDb } from "./src/db/schema.ts";
 import {
@@ -1704,19 +1708,26 @@ app.delete(["/api/usuarios/:id", "/api/postgres/usuarios/:id", "/api/postgres/cl
       return res.status(404).json({ error: "Usuário não encontrado ou já removido no PostgreSQL." });
     }
 
-    // Proteção de integridade referencial: impede excluir usuário que possui Ordens de Serviço vinculadas
-    const activeOrdersCount = await countServiceOrdersByClientId(id);
-    if (activeOrdersCount > 0) {
+    // Proteção transacional de integridade referencial:
+    // - Bloqueia exclusão se houver ordens de serviço em aberto / em andamento / aguardando
+    // - Desvincula ordens já concluídas ou canceladas para preservar histórico sem violar FK RESTRICT
+    const removal = await deleteUsuarioSafely(id);
+    if (removal.blocked) {
       return res.status(400).json({
-        error: `Acesso negado: O requisitante "${existingUser.name}" possui ${activeOrdersCount} ordem(ns) de serviço vinculada(s) e não pode ser excluído. Reatribua ou conclua as ordens antes da remoção.`
+        error: buildUserDeletionBlockedMessage(existingUser.name, removal.activeOrdersCount)
       });
     }
 
-    const deleted = await deleteUsuario(id);
-    if (!deleted) {
+    if (!removal.found || !removal.deleted) {
       return res.status(404).json({ error: "Usuário não encontrado ou já removido." });
     }
-    res.json({ success: true, message: `Usuário "${existingUser.name}" removido com sucesso do PostgreSQL.`, id });
+
+    res.json({
+      success: true,
+      message: `Usuário "${existingUser.name}" removido com sucesso do PostgreSQL.`,
+      id,
+      detachedOrdersCount: removal.detachedOrdersCount
+    });
   } catch (error: any) {
     console.error("Erro ao remover usuário no PostgreSQL:", error);
     res.status(500).json({ error: "Erro interno no servidor ao remover usuário." });
@@ -1836,6 +1847,31 @@ app.post("/api/postgres/service-orders", requireAuth as any, async (req: AuthReq
   } catch (error: any) {
     console.error("Erro ao salvar ordem de serviço no PostgreSQL:", error);
     res.status(500).json({ error: "Erro interno no servidor ao salvar ordem de serviço." });
+  }
+});
+
+// DELETE /api/postgres/service-orders/:id
+app.delete("/api/postgres/service-orders/:id", requireAuth as any, requireGestorOrAdmin as any, async (req: AuthRequest, res) => {
+  try {
+    const { id } = req.params;
+    if (!id || typeof id !== "string" || id.trim() === "") {
+      return res.status(400).json({ error: "ID de ordem de serviço inválido." });
+    }
+
+    const existingOrder = await getServiceOrderById(id);
+    if (!existingOrder) {
+      return res.status(404).json({ error: "Ordem de serviço não encontrada ou já removida no PostgreSQL." });
+    }
+
+    const deleted = await deleteServiceOrder(id);
+    if (!deleted) {
+      return res.status(404).json({ error: "Ordem de serviço não encontrada ou já removida no PostgreSQL." });
+    }
+
+    res.json({ success: true, id, message: `Ordem de serviço #${id} removida com sucesso do PostgreSQL.` });
+  } catch (error: any) {
+    console.error("Erro ao remover ordem de serviço no PostgreSQL:", error);
+    res.status(500).json({ error: "Erro interno no servidor ao remover ordem de serviço." });
   }
 });
 

@@ -3,6 +3,7 @@ import { db } from "./index.ts";
 import { users, usuarios, clients, professionals, serviceOrders, serviceCategories, systemLogs, loginAttempts, accessProfiles, revokedSessions, passwordResetTokens, type UserDb, type UsuarioDb } from "./schema.ts";
 import { eq, desc, and, lt, gt, isNull, sql } from "drizzle-orm";
 import type { Client, Professional, ServiceOrder, ServiceCategory, SystemLog, LoginAttempt, AccessProfile } from "../types.ts";
+import { isBlockingServiceOrderStatus, partitionClientServiceOrders } from "../utils/userDeletionValidation.ts";
 
 /**
  * ============================================================================
@@ -272,10 +273,70 @@ export async function getUsuarioById(id: string): Promise<Client | null> {
 export async function countServiceOrdersByClientId(clientId: string): Promise<number> {
   try {
     const rows = await db.select().from(serviceOrders).where(eq(serviceOrders.clientId, clientId));
-    return rows.length;
+    return rows.filter((row) => isBlockingServiceOrderStatus(row.status)).length;
   } catch (error) {
     console.error("Database error in countServiceOrdersByClientId:", error);
-    return 0;
+    throw new Error("Erro ao verificar ordens de serviço vinculadas ao usuário.", { cause: error });
+  }
+}
+
+export async function deleteUsuarioSafely(id: string): Promise<{
+  found: boolean;
+  deleted: boolean;
+  blocked: boolean;
+  activeOrdersCount: number;
+  detachedOrdersCount: number;
+}> {
+  try {
+    return await db.transaction(async (tx) => {
+      const targetUsers = await tx.select().from(usuarios).where(eq(usuarios.id, id));
+      if (targetUsers.length === 0) {
+        return { found: false, deleted: false, blocked: false, activeOrdersCount: 0, detachedOrdersCount: 0 };
+      }
+
+      const targetUser = targetUsers[0];
+      const linkedOrders = await tx.select().from(serviceOrders).where(eq(serviceOrders.clientId, id));
+      const { activeOrders, inactiveOrders } = partitionClientServiceOrders(linkedOrders);
+
+      if (activeOrders.length > 0) {
+        return {
+          found: true,
+          deleted: false,
+          blocked: true,
+          activeOrdersCount: activeOrders.length,
+          detachedOrdersCount: 0,
+        };
+      }
+
+      if (inactiveOrders.length > 0) {
+        for (const order of inactiveOrders) {
+          const existingData = (order.data as Record<string, any>) || {};
+          await tx
+            .update(serviceOrders)
+            .set({
+              clientId: null,
+              data: {
+                ...existingData,
+                formerClientId: id,
+                formerClientName: targetUser.name || existingData.formerClientName || "",
+              },
+            })
+            .where(eq(serviceOrders.id, order.id));
+        }
+      }
+
+      const result = await tx.delete(usuarios).where(eq(usuarios.id, id)).returning();
+      return {
+        found: true,
+        deleted: result.length > 0,
+        blocked: false,
+        activeOrdersCount: 0,
+        detachedOrdersCount: inactiveOrders.length,
+      };
+    });
+  } catch (error) {
+    console.error("Database error in deleteUsuarioSafely:", error);
+    throw new Error("Erro ao remover usuário no PostgreSQL.", { cause: error });
   }
 }
 
@@ -324,10 +385,11 @@ export async function getAllServiceOrders(): Promise<ServiceOrder[]> {
 export async function upsertServiceOrder(order: ServiceOrder) {
   try {
     const { id, clientId, title, description, category, status, priority, assignedTo, startDate, endDate, history, ...extraData } = order;
+    const normalizedClientId = clientId && String(clientId).trim() !== "" ? String(clientId).trim() : null;
     const result = await db.insert(serviceOrders)
       .values({
         id,
-        clientId: clientId || "",
+        clientId: normalizedClientId,
         title,
         description: description || "",
         category: category || "Geral",
@@ -342,7 +404,7 @@ export async function upsertServiceOrder(order: ServiceOrder) {
       .onConflictDoUpdate({
         target: serviceOrders.id,
         set: {
-          clientId: clientId || "",
+          clientId: normalizedClientId,
           title,
           description: description || "",
           category: category || "Geral",

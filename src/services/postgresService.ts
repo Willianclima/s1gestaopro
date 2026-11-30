@@ -77,7 +77,7 @@ export async function deleteUsuario(id: string): Promise<{ success: boolean; mes
   });
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));
-    throw new Error(errorData.error || "Erro ao remover usuário no PostgreSQL");
+    throw new ApiRequestError(errorData.error || "Erro ao remover usuário no PostgreSQL", res.status);
   }
   return res.json();
 }
@@ -87,12 +87,20 @@ export const savePostgresUsuario = createUsuario;
 export const fetchPostgresClients = fetchUsuarios;
 export const savePostgresClient = createUsuario;
 
-export async function fetchPostgresServiceOrders(): Promise<ServiceOrder[]> {
+export async function fetchPostgresServiceOrders(signal?: AbortSignal): Promise<ServiceOrder[]> {
   const res = await fetch("/api/postgres/service-orders", {
     headers: getApiAuthHeaders(),
+    signal,
   });
-  if (!res.ok) throw new Error("Erro ao buscar ordens de serviço no PostgreSQL");
-  return res.json();
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({}));
+    throw new ApiRequestError(errorData.error || "Erro ao buscar ordens de serviço no PostgreSQL", res.status);
+  }
+  const data = await res.json();
+  if (!Array.isArray(data)) {
+    throw new ApiRequestError("Resposta inválida ao buscar ordens de serviço no PostgreSQL", res.status);
+  }
+  return data;
 }
 
 export async function savePostgresServiceOrder(order: ServiceOrder) {
@@ -101,7 +109,22 @@ export async function savePostgresServiceOrder(order: ServiceOrder) {
     headers: getApiAuthHeaders(),
     body: JSON.stringify(order),
   });
-  if (!res.ok) throw new Error("Erro ao salvar ordem de serviço no PostgreSQL");
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({}));
+    throw new ApiRequestError(errorData.error || "Erro ao salvar ordem de serviço no PostgreSQL", res.status);
+  }
+  return res.json();
+}
+
+export async function deletePostgresServiceOrder(id: string): Promise<{ success: boolean; message?: string; id?: string }> {
+  const res = await fetch(`/api/postgres/service-orders/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: getApiAuthHeaders(),
+  });
+  if (!res.ok) {
+    const errorData = await res.json().catch(() => ({}));
+    throw new ApiRequestError(errorData.error || "Erro ao remover ordem de serviço no PostgreSQL", res.status);
+  }
   return res.json();
 }
 
