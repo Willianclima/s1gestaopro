@@ -731,17 +731,23 @@ app.post("/api/auth/verify-admin", adminLoginRateLimiter, (req, res) => {
 app.get("/api/auth/admin/status", async (_req, res) => {
   try {
     const envConfigured = Boolean(process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim() !== "");
+    const setupEnabled = Boolean(
+      !envConfigured &&
+      process.env.ADMIN_INITIAL_SETUP_SECRET &&
+      process.env.ADMIN_INITIAL_SETUP_SECRET.trim().length >= 32
+    );
     if (envConfigured) {
-      return res.json({ configured: true, mode: "env" });
+      return res.json({ configured: true, mode: "env", setupEnabled: false });
     }
     const dbConfigured = await hasConfiguredDbAdminPassword();
     return res.json({
       configured: dbConfigured,
-      mode: dbConfigured ? "database" : "unconfigured"
+      mode: dbConfigured ? "database" : "unconfigured",
+      setupEnabled: dbConfigured ? false : setupEnabled
     });
   } catch (error) {
     console.error("Erro ao verificar status administrativo:", error);
-    return res.status(500).json({ configured: false, mode: "unconfigured" });
+    return res.status(500).json({ configured: false, mode: "unconfigured", setupEnabled: false });
   }
 });
 

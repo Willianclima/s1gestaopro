@@ -637,8 +637,7 @@ export default function SmtpSettingsPanel({
       "service_mgt_whatsapp",
       "service_mgt_teams",
       "service_mgt_login_attempts",
-      "service_mgt_permissions3",
-      "admin_custom_password"
+      "service_mgt_permissions3"
     ];
     
     for (const k of keys) {
@@ -737,7 +736,6 @@ export default function SmtpSettingsPanel({
       "service_mgt_smtp": "Configuração do Servidor de Email",
       "service_mgt_whatsapp": "Configuração de Alertas WhatsApp",
       "service_mgt_permissions3": "Controle Modular de Permissões RBAC",
-      "admin_custom_password": "Senha Geral do Gestor Administrador",
       "service_mgt_logged_user": "Sessão do Usuário Logado",
       "service_mgt_login_attempts": "Histórico de Tentativas de Login",
       "service_mgt_internal_backups": "Histórico de Backups Internos",

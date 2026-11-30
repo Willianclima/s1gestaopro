@@ -87,7 +87,7 @@ export default function GmailIntegrationPanel({
   const handleLogin = async () => {
     setIsAuthenticating(true);
     try {
-      const result = await googleSignIn();
+      const result = await googleSignIn({ includeGmailScope: true });
       if (result) {
         setUser(result.user);
         setToken(result.accessToken);

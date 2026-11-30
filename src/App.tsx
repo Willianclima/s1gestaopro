@@ -412,6 +412,8 @@ export default function App() {
 
   // Google Workspace Integration State
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
+  const [googleAuthError, setGoogleAuthError] = useState("");
+  const googleAuthAttemptRef = useRef(0);
   const [googleWorkspaceData, setGoogleWorkspaceData] = useState<{
     email: string;
     name: string;
@@ -556,6 +558,7 @@ export default function App() {
 
   // Admin First-Run Configuration Status (env | database | unconfigured)
   const [adminAuthMode, setAdminAuthMode] = useState<"loading" | "env" | "database" | "unconfigured">("loading");
+  const [adminSetupEnabled, setAdminSetupEnabled] = useState(false);
   const [claimAdminMode, setClaimAdminMode] = useState(false);
   const [claimAdminDoc, setClaimAdminDoc] = useState("369.111.218-84");
   const [claimAdminSetupSecret, setClaimAdminSetupSecret] = useState("");
@@ -577,6 +580,13 @@ export default function App() {
   const [isSendingEmail, setIsSendingEmail] = useState(false);
   const [isRedeemingToken, setIsRedeemingToken] = useState(false);
 
+  // Remove chave legada insegura do navegador caso tenha sido gravada em versão anterior
+  useEffect(() => {
+    try {
+      localStorage.removeItem("admin_custom_password");
+    } catch {}
+  }, []);
+
   // Consulta o modo de autenticação administrativa ao exibir a tela de login
   useEffect(() => {
     if (currentUser) return;
@@ -587,9 +597,10 @@ export default function App() {
       .then((data) => {
         if (cancelled) return;
         const mode = data?.mode;
+        setAdminSetupEnabled(Boolean(data?.setupEnabled));
         if (mode === "env" || mode === "database" || mode === "unconfigured") {
           setAdminAuthMode(mode);
-          if (mode !== "unconfigured") {
+          if (mode !== "unconfigured" || !data?.setupEnabled) {
             setClaimAdminMode(false);
           }
         } else {
@@ -597,7 +608,10 @@ export default function App() {
         }
       })
       .catch(() => {
-        if (!cancelled) setAdminAuthMode("database");
+        if (!cancelled) {
+          setAdminAuthMode("database");
+          setAdminSetupEnabled(false);
+        }
       });
     return () => {
       cancelled = true;
@@ -2488,9 +2502,11 @@ export default function App() {
       } else {
         if (res.status === 503 && data?.code === "ADMIN_UNCONFIGURED") {
           setAdminAuthMode("unconfigured");
-          setClaimAdminMode(true);
-          setClaimAdminDoc("369.111.218-84");
-          setClaimAdminError("");
+          if (adminSetupEnabled) {
+            setClaimAdminMode(true);
+            setClaimAdminDoc("369.111.218-84");
+            setClaimAdminError("");
+          }
         }
         const errMsg = data.message || "CPF ou senha incorretos.";
         setLoginError(`⚠️ ${errMsg}`);
@@ -2567,17 +2583,31 @@ export default function App() {
     }
   };
 
+  const handleCancelGoogleAuth = () => {
+    googleAuthAttemptRef.current += 1;
+    setIsGoogleLoading(false);
+    setGoogleAuthError("Conexão com o Google cancelada. Você pode tentar novamente.");
+  };
+
   // Google Workspace Authentication & Account Provisioning Handler
   const handleGoogleWorkspaceAuth = async () => {
+    const attemptId = ++googleAuthAttemptRef.current;
     setIsGoogleLoading(true);
     setLoginError("");
+    setGoogleAuthError("");
     try {
       const res = await googleSignIn();
+      if (googleAuthAttemptRef.current !== attemptId) {
+        return;
+      }
       if (!res || !res.user) {
         throw new Error("Não foi possível obter dados da conta Google.");
       }
       const { user } = res;
-      const idToken = await user.getIdToken().catch(() => "");
+      const idToken = await Promise.race([
+        user.getIdToken().catch(() => ""),
+        new Promise<string>((resolve) => setTimeout(() => resolve(""), 3000))
+      ]);
       if (idToken) {
         setAuthToken(idToken);
       }
@@ -2701,11 +2731,31 @@ export default function App() {
         soundType: "chime"
       });
     } catch (err: any) {
+      if (googleAuthAttemptRef.current !== attemptId) {
+        return;
+      }
       console.error("Erro no Google Auth:", err);
-      setLoginError("Erro ao conectar com Google Workspace: " + (err.message || "Tente novamente."));
-      toastError("Não foi possível autenticar com o Google.", "Falha na Autenticação");
+      const code = err?.code || "";
+      let friendlyMessage = err?.message || "Tente novamente.";
+      if (code === "auth/popup-blocked") {
+        friendlyMessage = "O navegador bloqueou o popup do Google. Libere os popups para este site ou abra o app em uma nova aba.";
+      } else if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
+        friendlyMessage = "A janela de login do Google foi fechada antes de concluir a autenticação.";
+      } else if (code === "auth/popup-timeout") {
+        friendlyMessage = "A janela do Google não respondeu a tempo. Libere popups ou abra o app fora do iframe em uma nova aba.";
+      } else if (code === "auth/unauthorized-domain") {
+        friendlyMessage = `Este domínio (${window.location.hostname}) ainda não está autorizado no Firebase Authentication (Authorized domains).`;
+      } else if (code === "auth/network-request-failed") {
+        friendlyMessage = "Falha de rede ao comunicar com o Google. Verifique sua conexão e tente novamente.";
+      }
+      const fullMsg = `Erro ao conectar com Google: ${friendlyMessage}`;
+      setGoogleAuthError(fullMsg);
+      setLoginError(fullMsg);
+      toastError(friendlyMessage, "Falha na Autenticação Google");
     } finally {
-      setIsGoogleLoading(false);
+      if (googleAuthAttemptRef.current === attemptId) {
+        setIsGoogleLoading(false);
+      }
     }
   };
 
@@ -3329,28 +3379,36 @@ export default function App() {
                       <Key className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                       <div>
                         <h4 className="text-xs font-extrabold text-amber-300 uppercase tracking-wider">
-                          Primeiro Acesso do Administrador Mestre
+                          Configuração Inicial do Administrador Mestre
                         </h4>
-                        <p className="text-[11px] text-slate-300 leading-relaxed mt-0.5">
-                          Nenhuma senha de administrador foi definida ainda neste ambiente publicado. Configure sua senha inicial agora para acessar com CPF e senha.
-                        </p>
+                        {adminSetupEnabled ? (
+                          <p className="text-[11px] text-slate-300 leading-relaxed mt-0.5">
+                            O segredo temporário está ativo no servidor. Clique em <strong>Configurar Agora</strong> para definir a senha inicial do administrador no PostgreSQL.
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-slate-300 leading-relaxed mt-0.5">
+                            Nenhuma senha de administrador está configurada para login por CPF ainda. Para habilitar o acesso, entre via <strong>Conta Google</strong> (<span className="font-mono text-amber-200">willianclima@gmail.com</span>) e defina sua senha em <strong>Meu Perfil</strong>, ou configure <strong>ADMIN_PASSWORD</strong> / <strong>ADMIN_INITIAL_SETUP_SECRET</strong> em <strong>Configurações → Secrets</strong> do servidor.
+                          </p>
+                        )}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setClaimAdminMode((prev) => !prev);
-                        setClaimAdminError("");
-                      }}
-                      className="shrink-0 bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[10px] uppercase tracking-wider px-3 py-1.5 rounded-xl cursor-pointer transition-all"
-                    >
-                      {claimAdminMode ? "Voltar ao Login" : "Configurar Agora"}
-                    </button>
+                    {adminSetupEnabled && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setClaimAdminMode((prev) => !prev);
+                          setClaimAdminError("");
+                        }}
+                        className="shrink-0 bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[10px] uppercase tracking-wider px-3 py-1.5 rounded-xl cursor-pointer transition-all"
+                      >
+                        {claimAdminMode ? "Voltar ao Login" : "Configurar Agora"}
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
 
-              {claimAdminMode && adminAuthMode === "unconfigured" ? (
+              {claimAdminMode && adminAuthMode === "unconfigured" && adminSetupEnabled ? (
                 <form onSubmit={handleClaimInitialAdminPassword} className="space-y-4 bg-slate-950/80 border border-amber-500/40 rounded-2xl p-5">
                   <div className="space-y-1 border-b border-slate-800 pb-3">
                     <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
@@ -3560,7 +3618,7 @@ export default function App() {
                   type="button"
                   disabled={isGoogleLoading}
                   onClick={handleGoogleWorkspaceAuth}
-                  className="w-full bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs py-3.5 px-4 rounded-2xl border border-slate-700/80 shadow-md flex items-center justify-center gap-3 transition-all cursor-pointer hover:border-indigo-500/60 hover:shadow-indigo-500/10 group active:scale-[0.99]"
+                  className="w-full bg-slate-900 hover:bg-slate-800 disabled:opacity-75 text-white font-bold text-xs py-3.5 px-4 rounded-2xl border border-slate-700/80 shadow-md flex items-center justify-center gap-3 transition-all cursor-pointer hover:border-indigo-500/60 hover:shadow-indigo-500/10 group active:scale-[0.99]"
                 >
                   {isGoogleLoading ? (
                     <RefreshCw className="w-5 h-5 text-indigo-400 animate-spin" />
@@ -3578,6 +3636,25 @@ export default function App() {
                     {isGoogleLoading ? "Conectando ao Google..." : "Entrar com Conta Google"}
                   </span>
                 </button>
+                {isGoogleLoading && (
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <span className="text-[11px] text-slate-400">
+                      Se a janela do Google não abriu, verifique o bloqueador de popups.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCancelGoogleAuth}
+                      className="text-[11px] font-bold text-amber-400 hover:text-amber-300 underline cursor-pointer shrink-0"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                )}
+                {googleAuthError && (
+                  <p className="text-xs text-rose-400 font-bold bg-rose-950/40 p-3 rounded-xl border border-rose-900/30 text-left">
+                    ⚠️ {googleAuthError}
+                  </p>
+                )}
                 <p className="text-[10px] text-slate-400 leading-tight text-center">
                   Acesso rápido e automático para servidores e requisitantes municipais.
                 </p>

@@ -21,12 +21,36 @@ setPersistence(auth, browserLocalPersistence).catch(err => {
   console.warn("Could not enable browserLocalPersistence in Firebase Auth:", err);
 });
 
-const provider = new GoogleAuthProvider();
-provider.addScope('https://www.googleapis.com/auth/gmail.send');
+const authProvider = new GoogleAuthProvider();
+authProvider.setCustomParameters({ prompt: 'select_account' });
+
+const gmailProvider = new GoogleAuthProvider();
+gmailProvider.addScope('https://www.googleapis.com/auth/gmail.send');
+gmailProvider.setCustomParameters({ prompt: 'select_account' });
 
 import { setAuthToken, clearAuthToken, getApiAuthHeaders } from './apiAuth';
 let cachedAccessToken: string | null = null;
 let isSigningIn = false;
+
+const PROFILE_REQUEST_TIMEOUT_MS = 4000;
+const POPUP_SIGNIN_TIMEOUT_MS = 45000;
+
+async function getIdTokenWithTimeout(user: User, timeoutMs = 3000): Promise<string> {
+  return Promise.race([
+    user.getIdToken().catch(() => ''),
+    new Promise<string>((resolve) => setTimeout(() => resolve(''), timeoutMs))
+  ]);
+}
+
+async function fetchWithTimeout(input: RequestInfo | URL, init: RequestInit, timeoutMs = PROFILE_REQUEST_TIMEOUT_MS): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export interface UserProfileData {
   uid: string;
@@ -40,6 +64,19 @@ export interface UserProfileData {
   createdAt?: string;
 }
 
+function buildFallbackProfile(user: User): UserProfileData {
+  const isMasterAdmin = user.email?.toLowerCase() === 'willianclima@gmail.com';
+  return {
+    uid: user.uid,
+    email: user.email || '',
+    name: user.displayName || (user.email ? user.email.split('@')[0] : 'Usuário Google'),
+    document: isMasterAdmin ? '369.111.218-84' : '',
+    userType: isMasterAdmin ? 'admin' : 'requisitante',
+    photoURL: user.photoURL || undefined,
+    createdAt: new Date().toISOString()
+  };
+}
+
 /**
  * Consulta e retorna o perfil estendido do usuário armazenado na tabela 'users' do PostgreSQL.
  *
@@ -48,11 +85,11 @@ export interface UserProfileData {
  */
 export const getUserProfile = async (uid: string): Promise<UserProfileData | null> => {
   try {
-    let token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
+    const token = auth.currentUser ? await getIdTokenWithTimeout(auth.currentUser) : '';
     if (token) setAuthToken(token);
     const headers = getApiAuthHeaders();
 
-    const res = await fetch(`/api/postgres/users/${encodeURIComponent(uid)}`, {
+    const res = await fetchWithTimeout(`/api/postgres/users/${encodeURIComponent(uid)}`, {
       headers
     });
     if (res.ok) {
@@ -61,7 +98,7 @@ export const getUserProfile = async (uid: string): Promise<UserProfileData | nul
     }
     return null;
   } catch (err) {
-    console.warn("[PostgreSQL] Erro ao buscar perfil de usuário:", err);
+    console.warn("[PostgreSQL] Erro ou tempo esgotado ao buscar perfil de usuário:", err);
     return null;
   }
 };
@@ -73,23 +110,23 @@ export const getUserProfile = async (uid: string): Promise<UserProfileData | nul
  */
 export const saveUserProfile = async (profile: UserProfileData): Promise<void> => {
   try {
-    let token = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => "") : "";
+    const token = auth.currentUser ? await getIdTokenWithTimeout(auth.currentUser) : '';
     if (token) setAuthToken(token);
     const headers = getApiAuthHeaders();
 
-    await fetch('/api/postgres/users', {
+    await fetchWithTimeout('/api/postgres/users', {
       method: 'POST',
       headers,
       body: JSON.stringify(profile)
     });
   } catch (err) {
-    console.error("[PostgreSQL] Erro ao salvar perfil de usuário:", err);
+    console.warn("[PostgreSQL] Erro ou tempo esgotado ao salvar perfil de usuário:", err);
   }
 };
 
 /**
  * Inscreve um ouvinte (listener) para monitorar alterações no estado de autenticação do Firebase.
- * Ao identificar um usuário logado, recupera ou cria automaticamente o perfil estendido no Firestore.
+ * Ao identificar um usuário logado, recupera ou cria automaticamente o perfil estendido.
  *
  * @param onUserChanged - Callback acionado quando o estado de autenticação muda, recebendo o usuário Firebase `User` e o `UserProfileData`.
  * @returns Função de cancelamento de inscrição (`unsubscribe`).
@@ -99,20 +136,13 @@ export const subscribeToAuthChanges = (
 ) => {
   return onAuthStateChanged(auth, async (user: User | null) => {
     if (user) {
+      const idToken = await getIdTokenWithTimeout(user);
+      if (idToken) setAuthToken(idToken);
+
       let profile = await getUserProfile(user.uid);
       if (!profile) {
-        // Create initial fallback profile from Auth info
-        const isMasterAdmin = user.email?.toLowerCase() === 'willianclima@gmail.com';
-        profile = {
-          uid: user.uid,
-          email: user.email || '',
-          name: user.displayName || (user.email ? user.email.split('@')[0] : 'Usuário'),
-          document: isMasterAdmin ? '369.111.218-84' : '',
-          userType: isMasterAdmin ? 'admin' : 'requisitante',
-          photoURL: user.photoURL || undefined,
-          createdAt: new Date().toISOString()
-        };
-        await saveUserProfile(profile);
+        profile = buildFallbackProfile(user);
+        void saveUserProfile(profile);
       }
       onUserChanged(user, profile);
     } else {
@@ -134,7 +164,7 @@ export const initAuth = (
 ) => {
   return onAuthStateChanged(auth, async (user: User | null) => {
     if (user) {
-      const idToken = await user.getIdToken().catch(() => '');
+      const idToken = await getIdTokenWithTimeout(user);
       const tokenToUse = cachedAccessToken || idToken;
       if (onAuthSuccess) onAuthSuccess(user, tokenToUse);
     } else {
@@ -146,32 +176,41 @@ export const initAuth = (
 
 /**
  * Realiza a autenticação social via Google OAuth utilizando popup.
- * Captura o token de acesso OAuth, garante a existência do perfil no Firestore e retorna o objeto de usuário.
+ * Captura o token de acesso OAuth, sincroniza o perfil com segurança e retorna o objeto de usuário.
  *
  * @returns Objeto contendo as credenciais do usuário (`user`), token de acesso (`accessToken`) e o perfil estendido (`profile`).
- * @throws Lança erro caso a janela popup seja fechada ou ocorra falha no provedor de autenticação.
+ * @throws Lança erro caso a janela popup seja fechada, bloqueada, expire ou ocorra falha no provedor de autenticação.
  */
-export const googleSignIn = async (): Promise<{ user: User; accessToken: string; profile: UserProfileData } | null> => {
+export const googleSignIn = async (options?: {
+  includeGmailScope?: boolean;
+}): Promise<{ user: User; accessToken: string; profile: UserProfileData } | null> => {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
+    const selectedProvider = options?.includeGmailScope ? gmailProvider : authProvider;
+
+    const popupPromise = signInWithPopup(auth, selectedProvider);
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      setTimeout(() => {
+        const timeoutErr = new Error(
+          'Tempo limite excedido aguardando a janela do Google. Verifique se o popup foi bloqueado ou fechado e tente novamente.'
+        ) as Error & { code?: string };
+        timeoutErr.code = 'auth/popup-timeout';
+        reject(timeoutErr);
+      }, POPUP_SIGNIN_TIMEOUT_MS);
+    });
+
+    const result = await Promise.race([popupPromise, timeoutPromise]);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     cachedAccessToken = credential?.accessToken || null;
 
     const user = result.user;
+    const idToken = await getIdTokenWithTimeout(user);
+    if (idToken) setAuthToken(idToken);
+
     let profile = await getUserProfile(user.uid);
     if (!profile) {
-      const isMasterAdmin = user.email?.toLowerCase() === 'willianclima@gmail.com';
-      profile = {
-        uid: user.uid,
-        email: user.email || '',
-        name: user.displayName || (user.email ? user.email.split('@')[0] : 'Usuário Google'),
-        document: isMasterAdmin ? '369.111.218-84' : '',
-        userType: isMasterAdmin ? 'admin' : 'requisitante',
-        photoURL: user.photoURL || undefined,
-        createdAt: new Date().toISOString()
-      };
-      await saveUserProfile(profile);
+      profile = buildFallbackProfile(user);
+      void saveUserProfile(profile);
     }
 
     return { user, accessToken: cachedAccessToken || '', profile };
