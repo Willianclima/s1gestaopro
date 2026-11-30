@@ -673,7 +673,7 @@ app.post("/api/auth/verify-admin", adminLoginRateLimiter, (req, res) => {
     const { document, password } = req.body;
     const normalizedDoc = (document || "").toString().replace(/\D/g, "");
     
-    const allowedAdminCpfs = ["36911121884", "99999999999"];
+    const allowedAdminCpfs = ["36911121884"];
     if (!allowedAdminCpfs.includes(normalizedDoc)) {
       return res.status(401).json({ success: false, message: "CPF não cadastrado como canal de Gestor Administrador." });
     }
@@ -756,27 +756,41 @@ app.post("/api/auth/admin/claim-password", adminLoginRateLimiter, async (req, re
       });
     }
 
-    const alreadyConfigured = await hasConfiguredDbAdminPassword();
-    if (alreadyConfigured) {
-      return res.status(409).json({
+    const configuredSetupSecret = process.env.ADMIN_INITIAL_SETUP_SECRET || "";
+    if (configuredSetupSecret.trim().length < 32) {
+      return res.status(503).json({
         success: false,
-        message: "A senha inicial de administrador já foi configurada. Faça login normalmente."
+        message: "A configuração inicial do administrador está desabilitada: o segredo temporário não está configurado no servidor."
       });
     }
 
-    const { document, password } = req.body || {};
+    const { document, password, setupSecret } = req.body || {};
     const normalizedDoc = (document || "").toString().replace(/\D/g, "");
-    if (normalizedDoc !== "36911121884") {
+    if (normalizedDoc !== "36911121884" || !validateCPFAlgorithm(normalizedDoc).isValid) {
       return res.status(403).json({
         success: false,
         message: "Somente o CPF do Administrador Mestre autorizado pode realizar o primeiro acesso."
       });
     }
 
+    const expectedSecret = Buffer.from(configuredSetupSecret);
+    const suppliedSecret = Buffer.from(typeof setupSecret === "string" ? setupSecret : "");
+    if (expectedSecret.length !== suppliedSecret.length || !crypto.timingSafeEqual(expectedSecret, suppliedSecret)) {
+      return res.status(401).json({ success: false, message: "Segredo temporário de configuração inválido." });
+    }
+
     if (!password || typeof password !== "string" || password.length < 6) {
       return res.status(400).json({
         success: false,
         message: "A senha inicial de administrador deve possuir pelo menos 6 caracteres."
+      });
+    }
+
+    const alreadyConfigured = await hasConfiguredDbAdminPassword();
+    if (alreadyConfigured) {
+      return res.status(409).json({
+        success: false,
+        message: "A senha inicial de administrador já foi configurada. Faça login normalmente."
       });
     }
 
@@ -853,7 +867,7 @@ app.post("/api/auth/login", userLoginRateLimiter, async (req, res) => {
     }
 
     // 1. Canal de Administrador Mestre
-    const allowedAdminCpfs = ["36911121884", "99999999999"];
+    const allowedAdminCpfs = ["36911121884"];
     if (allowedAdminCpfs.includes(normalizedDoc)) {
       const serverAdminPass = process.env.ADMIN_PASSWORD?.trim();
       if (serverAdminPass) {
@@ -1020,24 +1034,21 @@ app.post("/api/auth/logout", requireAuth as any, async (req: AuthRequest, res) =
 // Mitigação rigorosa de enumeração de contas: sempre retorna resposta genérica idêntica
 app.post("/api/auth/request-activation", userLoginRateLimiter, async (req, res) => {
   try {
-    const { document, email } = req.body || {};
+    const { document } = req.body || {};
     const normalizedDoc = (document || "").toString().replace(/\D/g, "");
-    const normalizedEmail = (email || "").toString().trim().toLowerCase();
 
-    if (!normalizedDoc && !normalizedEmail) {
-      return res.status(400).json({ success: false, message: "Por favor, informe seu CPF ou e-mail cadastrado." });
+    if (!validateCPFAlgorithm(normalizedDoc).isValid) {
+      return res.status(400).json({ success: false, message: "Informe um CPF válido para solicitar a recuperação." });
     }
 
     const genericResponse = {
       success: true,
-      message: "Solicitação de ativação registrada. Caso os dados pertençam a uma conta elegível, a ativação poderá ser concluída pelo canal oficial habilitado ou mediante atendimento presencial com a administração municipal."
+      message: "Solicitação registrada. A redefinição automática ainda não está habilitada; procure a Administração para concluir a recuperação com segurança."
     };
 
-    // Busca contas correspondentes em 'users' por CPF ou e-mail
-    const matchingUsers = await findUsersByDocumentOrEmail(
-      normalizedDoc || undefined,
-      normalizedEmail || undefined
-    );
+    // CPF válido é o identificador obrigatório para recuperação; a resposta
+    // permanece genérica para não revelar se a conta existe.
+    const matchingUsers = await findUsersByDocumentOrEmail(normalizedDoc, undefined);
 
     // 1. Múltiplas correspondências: ambiguidade cadastral detectada
     if (matchingUsers.length > 1) {
@@ -1423,7 +1434,7 @@ app.post(["/api/usuarios", "/api/postgres/usuarios", "/api/postgres/clients"], o
     }
 
     // Sanitização de segurança: senhas nunca são salvas no objeto de 'usuarios'
-    const { password: _p, senha: _s, ...cleanBody } = body;
+    const { password: _p, senha: _s, createAccount: _createAccount, ...cleanBody } = body;
 
     let finalStatus = cleanBody.status || "ativo";
     let finalUserType = cleanBody.userType || "requisitante";

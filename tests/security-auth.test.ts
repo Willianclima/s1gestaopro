@@ -1803,7 +1803,7 @@ async function runSecurityTestSuite() {
     console.log("\n📌 Grupo 12: Transição Segura de Contas Legadas (Sem Hash / Ativação)");
 
     const testLegacyUid = `legacy-user-${Date.now()}`;
-    const testLegacyDoc = "55566677788";
+    const testLegacyDoc = "45612378955";
     testCleanupRegistry.users.add(testLegacyUid);
     testCleanupRegistry.resetTokenUserIds.add(testLegacyUid);
     testCleanupRegistry.revokedSessionIdentifiers.add(testLegacyUid);
@@ -1851,17 +1851,17 @@ async function runSecurityTestSuite() {
     );
     const reqActData = await resReqActivation.json();
     assert(
-      reqActData.success === true && reqActData.message.includes("ativação registrada"),
+      reqActData.success === true && reqActData.message.includes("Solicitação registrada"),
       "Mensagem genérica informa processamento seguro sem revelar existência de conta",
       "true",
-      String(reqActData.success === true && reqActData.message.includes("ativação registrada"))
+      String(reqActData.success === true && reqActData.message.includes("Solicitação registrada"))
     );
 
     // 12.3 Solicitação pública com CPF inexistente retorna EXATAMENTE a mesma mensagem genérica
     const resReqNonExistent = await fetch(`${baseUrl}/api/auth/request-activation`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ document: "99988877700" })
+      body: JSON.stringify({ document: "82640371517" })
     });
     assert(
       resReqNonExistent.status === 200,
@@ -2296,7 +2296,7 @@ async function runSecurityTestSuite() {
 
     // 14.6 Associação com cadastro operacional único existente e preservação de vínculos com OS
     const opSingleUid = `cli-op-link-${Date.now()}`;
-    const opSingleDoc = "56789012303";
+    const opSingleDoc = "74018362978";
     const opOrderId = `so-link-${Date.now()}`;
     testCleanupRegistry.usuarios.add(opSingleUid);
     testCleanupRegistry.users.add(opSingleUid);
@@ -2677,24 +2677,24 @@ async function runSecurityTestSuite() {
       String(threwSimError === true && failSimCheck === null)
     );
 
-    // 15.5 Solicitação de Ativação por E-mail Não Revela Existência de Conta
+    // 15.5 CPF é obrigatório; e-mail sozinho não pode iniciar recuperação
     const resReqEmailNonExistent = await fetch(`${baseUrl}/api/auth/request-activation`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email: "inexistente.email@s1gestao.local" })
     });
     assert(
-      resReqEmailNonExistent.status === 200,
-      "POST /api/auth/request-activation por e-mail inexistente retorna 200 OK com mensagem neutra",
-      "200",
+      resReqEmailNonExistent.status === 400,
+      "POST /api/auth/request-activation rejeita solicitação sem CPF",
+      "400",
       String(resReqEmailNonExistent.status)
     );
     const emailNonExistentData = await resReqEmailNonExistent.json();
     assert(
-      emailNonExistentData.success === true && emailNonExistentData.message.includes("ativação registrada"),
-      "Anti-enumeração: Resposta de ativação por e-mail não revela se a conta existe",
-      "true",
-      String(emailNonExistentData.success === true && emailNonExistentData.message.includes("ativação registrada"))
+      emailNonExistentData.success === false && emailNonExistentData.message.includes("CPF válido"),
+      "Solicitação sem CPF é rejeitada e não consulta contas por e-mail",
+      "false|CPF válido",
+      `${emailNonExistentData.success}|${emailNonExistentData.message}`
     );
     await registerTestLogs();
 
@@ -2716,27 +2716,19 @@ async function runSecurityTestSuite() {
     );
     await registerTestLogs();
 
-    // 15.7 Tratamento Seguro de Ambiguidade sem Escolha Arbitrária de Conta
-    const ambigUser1 = `ambig-user-1-${Date.now()}`;
-    const ambigUser2 = `ambig-user-2-${Date.now()}`;
-    const sharedEmail = `compartilhado-${Date.now()}@s1gestao.local`;
-    testCleanupRegistry.users.add(ambigUser1);
-    testCleanupRegistry.users.add(ambigUser2);
-    await createUserAccount({ uid: ambigUser1, email: sharedEmail, name: "Usuário Compartilhado 1", userType: "requisitante", status: "ativo" });
-    await createUserAccount({ uid: ambigUser2, email: sharedEmail, name: "Usuário Compartilhado 2", userType: "requisitante", status: "ativo" });
-
-    const resAmbigActivation = await fetch(`${baseUrl}/api/auth/request-activation`, {
+    // 15.7 CPFs matematicamente inválidos não abrem solicitação de recuperação
+    const resInvalidRecoveryCpf = await fetch(`${baseUrl}/api/auth/request-activation`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: sharedEmail })
+      body: JSON.stringify({ document: "11111111111" })
     });
+    const invalidRecoveryCpfData = await resInvalidRecoveryCpf.json();
     assert(
-      resAmbigActivation.status === 200,
-      "Tratamento de Ambiguidade: Requisição com múltiplas contas correspondentes retorna mensagem genérica segura (200 OK)",
-      "200",
-      String(resAmbigActivation.status)
+      resInvalidRecoveryCpf.status === 400 && invalidRecoveryCpfData.success === false,
+      "CPF matematicamente inválido é rejeitado antes da busca de contas",
+      "400|false",
+      `${resInvalidRecoveryCpf.status}|${invalidRecoveryCpfData.success}`
     );
-    await registerTestLogs();
 
     // 15.8 Atomicidade Transacional: Falha na Criação da Conta Reverte Cadastro em usuarios (Rollback)
     const rollbackTestId = `tx-rollback-usr-${Date.now()}`;

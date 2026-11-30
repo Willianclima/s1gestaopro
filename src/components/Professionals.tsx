@@ -96,7 +96,6 @@ export default function Professionals({
   const [name, setName] = useState("");
   const [role, setRole] = useState("Técnico");
   const [document, setDocument] = useState("");
-  const [password, setPassword] = useState("");
   const [selectedSpecialties, setSelectedSpecialties] = useState<string[]>([]);
   const [workLocation, setWorkLocation] = useState("");
 
@@ -131,7 +130,6 @@ export default function Professionals({
         specialty: finalSpecialtyStr,
         specialties: finalSpecialties,
         document,
-        password: password || "123",
         workLocation: workLocation || undefined
       };
       onUpdateProfessional(updatedProf);
@@ -144,7 +142,6 @@ export default function Professionals({
         specialties: finalSpecialties,
         userType: "profissional",
         document,
-        password: password || "123",
         workLocation: workLocation || undefined
       };
       onAddProfessional(newProf);
@@ -157,7 +154,6 @@ export default function Professionals({
     setName("");
     setRole("Técnico");
     setDocument("");
-    setPassword("");
     setSelectedSpecialties([]);
     setWorkLocation("");
     setIsImportingUser(false);
@@ -174,7 +170,6 @@ export default function Professionals({
       setName(prof.name);
       setRole(prof.role);
       setDocument(prof.document || "");
-      setPassword(prof.password || "123");
       setSelectedSpecialties(prof.specialties || []);
       setWorkLocation(prof.workLocation || "");
     } else {
@@ -182,7 +177,6 @@ export default function Professionals({
       setName("");
       setRole("Técnico");
       setDocument("");
-      setPassword("123");
       setSelectedSpecialties([]);
       setWorkLocation("");
     }
@@ -846,7 +840,6 @@ export default function Professionals({
                             setSelectedClientId("");
                             setName("");
                             setDocument("");
-                            setPassword("123");
                           }
                         }}
                         className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline uppercase tracking-wider cursor-pointer bg-transparent border-none p-0"
@@ -884,7 +877,6 @@ export default function Professionals({
                                     setSelectedClientId(c.id);
                                     setName(c.name);
                                     setDocument(c.document);
-                                    setPassword(c.password || "123");
                                     if (c.workLocation) {
                                       setWorkLocation(c.workLocation);
                                     }
@@ -943,18 +935,7 @@ export default function Professionals({
                   />
                 </div>
 
-                {/* Password / Senha */}
-                <div>
-                  <label className="block text-xs font-bold text-slate-703 uppercase tracking-wider mb-1.5">Senha de Acesso *</label>
-                  <input
-                    type="text"
-                    required
-                    className="w-full text-sm border border-slate-200 rounded-xl px-3.5 py-2.5 focus:outline-none focus:ring-2 focus:ring-slate-500/10 focus:border-slate-800 bg-slate-50/50 transition-all font-semibold text-slate-700"
-                    placeholder="Digite a senha"
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                  />
-                </div>
+                <p className="text-xs text-slate-500">A senha é configurada pela ativação segura da conta e não faz parte do cadastro operacional.</p>
 
                 {/* Role */}
                 <div>

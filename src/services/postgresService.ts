@@ -33,7 +33,18 @@ export async function fetchUsuarioById(id: string): Promise<Client> {
   return res.json();
 }
 
-export async function createUsuario(usuario: Partial<Client>): Promise<{ success: boolean; usuario: Client; client: Client }> {
+export type CreateUsuarioPayload = Partial<Client> & {
+  password?: string;
+  senha?: string;
+  createAccount?: boolean;
+};
+
+export async function createUsuario(usuario: CreateUsuarioPayload): Promise<{
+  success: boolean;
+  usuario: Client;
+  client: Client;
+  accountProvisioned?: boolean;
+}> {
   const res = await fetch("/api/usuarios", {
     method: "POST",
     headers: getApiAuthHeaders(),

@@ -21,6 +21,7 @@ import { reverseGeocodeCoordinates, fetchAddressFromCep } from "./services/addre
 import { playNotificationSound } from "./utils/notificationSound";
 import { broadcastNotification } from "./utils/broadcastNotification";
 import { checkAndTriggerSlaReminders } from "./utils/slaUtils";
+import { requestPasswordRecovery } from "./services/passwordRecovery";
 import { googleSignIn, logoutUser, subscribeToAuthChanges, saveUserProfile } from "./services/firebaseAuth";
 import { setAuthToken, clearAuthToken, getApiAuthHeaders } from "./services/apiAuth";
 import { 
@@ -557,6 +558,7 @@ export default function App() {
   const [adminAuthMode, setAdminAuthMode] = useState<"loading" | "env" | "database" | "unconfigured">("loading");
   const [claimAdminMode, setClaimAdminMode] = useState(false);
   const [claimAdminDoc, setClaimAdminDoc] = useState("369.111.218-84");
+  const [claimAdminSetupSecret, setClaimAdminSetupSecret] = useState("");
   const [claimAdminPassword, setClaimAdminPassword] = useState("");
   const [claimAdminConfirmPassword, setClaimAdminConfirmPassword] = useState("");
   const [claimAdminError, setClaimAdminError] = useState("");
@@ -638,19 +640,11 @@ export default function App() {
     };
   }, [currentUser, isChangePasswordOpen, showPasswordSection]);
 
-  // Password Reset Notification Simulator Overlay (LGPD)
-  const [simulatedNotification, setSimulatedNotification] = useState<{
+  const [activationTokenDialog, setActivationTokenDialog] = useState<{
     userName: string;
-    phone: string;
-    email: string;
-    tempPassword: string;
-    apiStatus?: "idle" | "sending" | "success" | "error";
-    apiResponse?: string;
-    apiUrlUsed?: string;
-    apiPayload?: string;
+    token: string;
+    expiresAt: string;
   } | null>(null);
-  const [copiedWhatsApp, setCopiedWhatsApp] = useState(false);
-  const [copiedEmail, setCopiedEmail] = useState(false);
 
   // Core persistence state
   const [permissions, setPermissions] = useState<Record<string, string[]>>(() => {
@@ -1592,7 +1586,6 @@ export default function App() {
           name: client.name,
           document: client.document,
           email: client.email,
-          password: client.password || "123",
           role: client.technicalRole || p.role || "Técnico",
           specialty: client.specialty || p.specialty || "Geral",
           specialties: client.specialty ? [client.specialty] : p.specialties || ["Geral"],
@@ -1604,7 +1597,6 @@ export default function App() {
           name: client.name,
           document: client.document,
           email: client.email,
-          password: client.password || "123",
           role: client.technicalRole || "Técnico",
           specialty: client.specialty || "Geral",
           specialties: [client.specialty || "Geral"],
@@ -1628,7 +1620,6 @@ export default function App() {
         name: prof.name,
         document: prof.document || c.document,
         email: prof.email || c.email,
-        password: prof.password || "123",
         isTechnician: true,
         specialty: prof.specialty,
         specialties: prof.specialties,
@@ -1646,7 +1637,6 @@ export default function App() {
         notes: "Criado automaticamente via Corpo Técnico.",
         createdAt: new Date().toISOString(),
         userType: "requisitante",
-        password: prof.password || "123",
         status: "ativo",
         isTechnician: true,
         specialty: prof.specialty,
@@ -1687,7 +1677,6 @@ export default function App() {
   };
 
   const handleUpdateClient = async (updatedClient: Client) => {
-    const oldClient = clients.find(c => c.id === updatedClient.id);
     try {
       // 1. Atualização oficial na API protegida (PostgreSQL)
       const res = await updateUsuario(updatedClient.id, updatedClient);
@@ -1700,10 +1689,7 @@ export default function App() {
       const newProfs = syncClientToProfessional(confirmedClient, professionals);
       updateProfessionalsState(newProfs);
       
-      let logDetail = `Os dados cadastrais do requisitante "${confirmedClient.name}" foram atualizados no PostgreSQL.`;
-      if (oldClient && oldClient.password !== confirmedClient.password) {
-        logDetail += " [Senha de acesso alterada pelo Gestor]";
-      }
+      const logDetail = `Os dados cadastrais do requisitante "${confirmedClient.name}" foram atualizados no PostgreSQL.`;
       
       addSystemLog(
         "Edição de Requisitante",
@@ -2079,16 +2065,12 @@ export default function App() {
   };
 
   const handleUpdateProfessional = (updatedProf: Professional) => {
-    const oldProf = professionals.find(p => p.id === updatedProf.id);
     updateProfessionalsState(professionals.map(p => p.id === updatedProf.id ? updatedProf : p));
 
     const newClients = syncProfessionalToClient(updatedProf, clients);
     updateClientsState(newClients);
 
-    let logDetail = `Os dados cadastrais e especialidades do técnico de campo "${updatedProf.name}" foram editados e atualizados pelo Gestor.`;
-    if (oldProf && oldProf.password !== updatedProf.password) {
-      logDetail += " [Senha de acesso atualizada de forma segura]";
-    }
+    const logDetail = `Os dados cadastrais e especialidades do técnico de campo "${updatedProf.name}" foram editados e atualizados pelo Gestor.`;
 
     addSystemLog(
       "Edição de Técnico",
@@ -2390,82 +2372,31 @@ export default function App() {
   };
 
   const handleResetPassword = async (id: string, type: "client" | "professional") => {
-    const defaultPassword = "123456";
-    let userName = "";
-    let phone = "";
-    let email = "";
+    const target = type === "client"
+      ? clients.find(client => client.id === id)
+      : professionals.find(professional => professional.id === id);
+    if (!target) return;
 
-    if (type === "client") {
-      const target = clients.find(c => c.id === id);
-      if (target) {
-        userName = target.name;
-        phone = target.phone || "";
-        email = target.email || "";
-
-        const updatedClients = clients.map(c => 
-          c.id === id 
-            ? { ...c, password: defaultPassword, failedAttempts: 0, blocked: false } 
-            : c
-        );
-        updateClientsState(updatedClients);
-      }
-    } else {
-      const target = professionals.find(p => p.id === id);
-      if (target) {
-        userName = target.name;
-        phone = "(18) 99124-7788"; // standard tech phone format
-        email = target.name.toLowerCase().split(" ")[0] + "@aracatubaservicos.com.br"; // tech professional email fallback
-
-        const updatedProfs = professionals.map(p => 
-          p.id === id 
-            ? { ...p, password: defaultPassword, failedAttempts: 0, blocked: false } 
-            : p
-        );
-        updateProfessionalsState(updatedProfs);
-      }
+    const document = target.document?.replace(/\D/g, "") || "";
+    if (!validateCPFAlgorithm(document).isValid) {
+      toastError("O cadastro precisa ter um CPF válido para gerar a ativação assistida.", "CPF inválido");
+      return;
     }
 
-    if (userName) {
-      // Record system log
-      addSystemLog(
-        "Reset de Senha",
-        `O Gestor redefiniu a senha da conta de "${userName}" para o padrão temporário "123456" e liberou o bloqueio.`,
-        "sistema"
-      );
-
-      const targetPhone = phone || "(18) 99123-4567";
-      const targetEmail = email || `${userName.toLowerCase().replace(/[^a-z0-9]/g, "")}@gmail.com`;
-
-      // Trigger modal immediately with "sending" / "idle" state
-      const defaultState = {
-        userName,
-        phone: targetPhone,
-        email: targetEmail,
-        tempPassword: defaultPassword,
-        apiStatus: (whatsappSettings.enabled ? "sending" : "idle") as any,
-        apiResponse: whatsappSettings.enabled ? "Processando disparo de API do WhatsApp..." : "Disparador automático desativado nas configurações.",
-        apiUrlUsed: whatsappSettings.apiUrl,
-        apiPayload: ""
-      };
-      
-      setSimulatedNotification(defaultState);
-      toastSuccess(`Credenciais de "${userName}" redefinidas com sucesso!`, "Senha Alterada");
-
-      if (whatsappSettings.enabled) {
-        const messageText = `Araçatuba Serviços de Manutenção: Olá ${userName}! Sua senha de acesso provisória foi redefinida para "123456". Altere-a imediatamente após realizar o login para manter seus dados seguros em conformidade com o sigilo da LGPD.`;
-        const res = await sendProgrammaticWhatsapp(targetPhone, messageText, whatsappSettings);
-        
-        setSimulatedNotification(prev => {
-          if (!prev || prev.userName !== userName) return prev;
-          return {
-            ...prev,
-            apiStatus: res.status,
-            apiResponse: res.message,
-            apiUrlUsed: res.urlUsed,
-            apiPayload: res.payload
-          };
-        });
+    try {
+      const response = await fetch("/api/auth/admin/generate-activation-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...getApiAuthHeaders() },
+        body: JSON.stringify({ document })
+      });
+      const result = await response.json();
+      if (!response.ok || !result.success || !result.token || !result.expiresAt) {
+        throw new Error(result.message || "Não foi possível gerar a ativação assistida.");
       }
+      setActivationTokenDialog({ userName: target.name, token: result.token, expiresAt: result.expiresAt });
+      addSystemLog("Token de Ativação", `Token de ativação assistida emitido para "${target.name}".`, "sistema");
+    } catch (error) {
+      toastError(error instanceof Error ? error.message : "Falha ao gerar ativação assistida.", "Falha na ativação");
     }
   };
 
@@ -2581,8 +2512,12 @@ export default function App() {
     setClaimAdminError("");
 
     const normalizedDoc = claimAdminDoc.replace(/\D/g, "");
-    if (normalizedDoc !== "36911121884") {
+    if (!validateCPFAlgorithm(normalizedDoc).isValid || normalizedDoc !== "36911121884") {
       setClaimAdminError("Somente o CPF do Administrador Mestre autorizado pode configurar a senha inicial.");
+      return;
+    }
+    if (!claimAdminSetupSecret.trim()) {
+      setClaimAdminError("Informe o segredo temporário de configuração fornecido pelo responsável pelo servidor.");
       return;
     }
     if (!claimAdminPassword || claimAdminPassword.length < 6) {
@@ -2601,6 +2536,7 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           document: normalizedDoc,
+          setupSecret: claimAdminSetupSecret,
           password: claimAdminPassword
         })
       });
@@ -2616,6 +2552,7 @@ export default function App() {
         setClaimAdminMode(false);
         setClaimAdminPassword("");
         setClaimAdminConfirmPassword("");
+        setClaimAdminSetupSecret("");
         setClaimAdminError("");
         setLoginError("");
         setActiveTab("dashboard");
@@ -2847,7 +2784,6 @@ export default function App() {
         ? `Usuário registrado com solicitação de Teste de 15 Dias. ${auditInfo}`
         : `Usuário registrado por Auto-Cadastro. ${auditInfo}`,
       createdAt: new Date().toISOString(),
-      password: regPassword || "123",
       status: isGoogleAuth ? "ativo" : "pendente_autorizacao",
       googleUid: googleWorkspaceData?.uid,
       isTrialRequested: regTrialRequested,
@@ -2857,12 +2793,26 @@ export default function App() {
       biddingTermsAccepted: regBiddingConsent
     };
 
+    let registeredClient: Client;
+    try {
+      const createPayload = isGoogleAuth
+        ? newClient
+        : { ...newClient, createAccount: true, password: regPassword };
+      const result = await createUsuario(createPayload);
+      registeredClient = result.usuario || result.client;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Não foi possível registrar o cadastro no servidor.";
+      setLoginError(message);
+      toastError(message, "Falha no Cadastro");
+      return;
+    }
+
     // Deduplicate and merge properly
     const clientMap = new Map<string, Client>();
     INITIAL_CLIENTS.forEach(c => clientMap.set(c.id, c));
     clients.forEach(c => clientMap.set(c.id, c));
     existingClients.forEach(c => clientMap.set(c.id, c));
-    clientMap.set(newClient.id, newClient);
+    clientMap.set(registeredClient.id, registeredClient);
 
     const updated = Array.from(clientMap.values());
     setClients(updated);
@@ -2888,7 +2838,7 @@ export default function App() {
     if (isGoogleAuth && googleWorkspaceData) {
       // Auto login immediately for Google Workspace users!
       const autoUser: CurrentUser = {
-        id: newId,
+        id: registeredClient.id,
         name: regName,
         document: regCPF,
         userType: "requisitante",
@@ -3012,26 +2962,11 @@ export default function App() {
     setResetInfo("");
     setResetSuccess("");
 
-    const normalizedCPF = resetCpf.replace(/\D/g, "");
-    if (!normalizedCPF || normalizedCPF.length !== 11) {
-      setResetError("Por favor, informe um CPF válido com 11 dígitos.");
-      return;
-    }
-
     setIsSendingEmail(true);
     try {
-      const res = await fetch("/api/auth/request-activation", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ document: normalizedCPF })
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setResetError(data.message || "Não foi possível registrar a solicitação.");
-        return;
-      }
+      const message = await requestPasswordRecovery(resetCpf);
       setResetInfo(
-        data.message ||
+        message ||
           "Solicitação registrada. Caso possua um token de ativação assistida de 64 caracteres, clique abaixo para informar o token e definir sua nova senha."
       );
       toastInfo("Solicitação registrada no servidor.", "Ativação de Senha");
@@ -3423,8 +3358,26 @@ export default function App() {
                       Configurar Senha Inicial do Administrador
                     </h3>
                     <p className="text-[11px] text-slate-400">
-                      Esta definição é única, protegida com Argon2id no PostgreSQL e habilita seu acesso imediato.
+                      Esta definição é única e protegida com Argon2id no PostgreSQL. Também exige um segredo temporário configurado pelo responsável pelo servidor.
                     </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                      Segredo Temporário de Configuração
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      autoComplete="off"
+                      value={claimAdminSetupSecret}
+                      onChange={(e) => {
+                        setClaimAdminSetupSecret(e.target.value);
+                        setClaimAdminError("");
+                      }}
+                      className="w-full text-sm font-semibold border border-slate-800 rounded-xl px-4 py-3 bg-slate-900 text-white focus:outline-none focus:border-amber-500"
+                      placeholder="Segredo temporário fornecido pelo responsável"
+                    />
                   </div>
 
                   <div>
@@ -3493,6 +3446,7 @@ export default function App() {
                       onClick={() => {
                         setClaimAdminMode(false);
                         setClaimAdminError("");
+                        setClaimAdminSetupSecret("");
                       }}
                       className="w-1/3 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs uppercase py-3.5 px-4 rounded-xl cursor-pointer transition-all"
                     >
@@ -5998,230 +5952,22 @@ export default function App() {
               </div>
             )}
 
-            {simulatedNotification && (
-              <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs overflow-y-auto">
-                <div className="bg-slate-55 rounded-3xl w-full max-w-4xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col my-8 animate-fade-in text-left">
-                  
-                  {/* Modal Header */}
-                  <div className="px-6 py-5 bg-[#121b22] text-white flex items-center justify-between shrink-0">
-                    <div className="flex items-center gap-3">
-                      <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-500/20 text-emerald-400 flex items-center justify-center">
-                        <Send className="w-5 h-5" />
-                      </div>
-                      <div>
-                        <h3 className="font-extrabold text-base tracking-tight text-white">Simulador de Envio - Credenciais (LGPD)</h3>
-                        <p className="text-[10px] text-emerald-400 font-bold uppercase tracking-wider">Notificação Enviada com Sucesso</p>
-                      </div>
-                    </div>
-                    <button 
-                      onClick={() => {
-                        setSimulatedNotification(null);
-                        setCopiedWhatsApp(false);
-                        setCopiedEmail(false);
-                      }}
-                      className="p-1.5 hover:bg-white/10 rounded-xl text-slate-300 hover:text-white transition-colors cursor-pointer"
-                    >
-                      <X className="w-5 h-5" />
-                    </button>
+            {activationTokenDialog && (
+              <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+                <div className="bg-white dark:bg-slate-900 rounded-2xl w-full max-w-lg shadow-2xl border border-slate-200 dark:border-slate-700 p-6 space-y-4">
+                  <div>
+                    <h3 className="font-bold text-lg text-slate-900 dark:text-white">Ativação assistida</h3>
+                    <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">Token de uso único para {activationTokenDialog.userName}. Entregue somente após confirmar a identidade por canal confiável.</p>
                   </div>
-
-                  {/* Modal Body */}
-                  <div className="p-6 sm:p-8 space-y-6 overflow-y-auto max-h-[70vh] bg-slate-50">
-                    <div className="bg-emerald-50 border border-emerald-200/60 p-4 rounded-2xl flex items-start gap-3">
-                      <div className="p-2 bg-emerald-100 text-emerald-800 rounded-lg shrink-0 mt-0.5 animate-bounce">
-                        <ShieldCheck className="w-4 h-4" />
-                      </div>
-                      <div className="text-xs text-emerald-950 leading-normal font-medium text-left">
-                        <p className="font-black text-emerald-900 uppercase tracking-wider mb-1 text-[10px]">Ativação & Comunicação Integrada</p>
-                        A senha de <strong>{simulatedNotification.userName}</strong> foi alterada para a nova senha provisória padrão <strong className="text-emerald-800">123456</strong> e o bloqueio de segurança foi removido. Os canais automatizados dispararam as seguintes comunicações:
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-stretch">
-                      
-                      {/* WhatsApp Simulation Column */}
-                      <div className="bg-emerald-950/5 border border-emerald-200/40 rounded-2xl p-4 sm:p-5 flex flex-col justify-between space-y-4">
-                        <div className="space-y-3.5">
-                          <div className="flex items-center justify-between border-b border-emerald-200/20 pb-2.5">
-                            <div className="flex items-center gap-2">
-                              <Smartphone className="w-4.5 h-4.5 text-emerald-600" />
-                              <span className="font-black text-slate-855 text-[11px] uppercase tracking-wider">WhatsApp Provisório</span>
-                            </div>
-                            <span className="text-[10.5px] bg-emerald-100 text-emerald-850 font-bold px-2.5 py-0.5 rounded-full font-mono">{simulatedNotification.phone}</span>
-                          </div>
-
-                          {/* Programmatic API Status Block */}
-                          {simulatedNotification.apiStatus && (
-                            <div className="p-3 bg-white border border-slate-200/50 rounded-xl text-left text-[11.5px] space-y-1.5 shadow-xs">
-                              {simulatedNotification.apiStatus === "sending" && (
-                                <div className="flex items-center gap-2 text-amber-850 font-extrabold text-[10.5px]">
-                                  <div className="w-2 h-2 rounded-full bg-amber-500 animate-ping shrink-0" />
-                                  <span>Invocando API do WhatsApp...</span>
-                                </div>
-                              )}
-                              {simulatedNotification.apiStatus === "success" && (
-                                <div className="space-y-1.5">
-                                  <div className="flex items-center gap-1.5 text-emerald-850 font-extrabold text-[10.5px]">
-                                    <CheckCircle className="w-4 h-4 text-emerald-500 shrink-0 animate-bounce" />
-                                    <span>ENVIADO PROGRAMATICAMENTE!</span>
-                                  </div>
-                                  <div className="text-[10px] text-slate-600 font-medium leading-normal bg-slate-50 p-2 border border-slate-100 rounded-lg">
-                                    <span className="font-extrabold uppercase text-[8.5px] text-slate-400 block mb-0.5">Resposta do Servidor:</span>
-                                    <div className="max-h-[60px] scroll-narrow overflow-y-auto font-mono text-[9px] break-all whitespace-pre-wrap">{simulatedNotification.apiResponse || "Resposta vazia (Sucesso)"}</div>
-                                  </div>
-                                </div>
-                              )}
-                              {simulatedNotification.apiStatus === "error" && (
-                                <div className="space-y-1.5">
-                                  <div className="flex items-center gap-1.5 text-rose-850 font-extrabold text-[10.5px]">
-                                    <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0" />
-                                    <span>FALHA NO DISPARO AUTOMÁTICO</span>
-                                  </div>
-                                  <div className="text-[10px] text-rose-650 font-medium leading-normal bg-rose-50/50 p-2 border border-rose-100 rounded-lg">
-                                    <span className="font-extrabold uppercase text-[8.5px] text-rose-455 block mb-0.5">Motivo do Erro:</span>
-                                    <div className="max-h-[60px] scroll-narrow overflow-y-auto font-mono text-[9px] break-all whitespace-pre-wrap text-rose-600">{simulatedNotification.apiResponse}</div>
-                                  </div>
-                                </div>
-                              )}
-                              {simulatedNotification.apiStatus === "idle" && (
-                                <div className="flex items-center gap-1.5 text-slate-600 font-semibold text-[10px]">
-                                  <span className="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0" />
-                                  <span>Disparador de WhatsApp desativado</span>
-                                </div>
-                              )}
-                            </div>
-                          )}
-
-                          {/* Chat Box Visual */}
-                          <div className="bg-[#efeae2] border border-emerald-150 rounded-xl p-3.5 min-h-[220px] flex flex-col justify-end relative overflow-hidden">
-                            <div className="bg-[#d9fdd3] rounded-lg p-3 text-[11px] text-slate-800 shadow-sm max-w-[95%] relative mt-auto ml-auto border border-emerald-200/30">
-                              <p className="font-bold text-emerald-850 text-[10px] mb-1">🔑 Araçatuba Suporte</p>
-                              <p className="leading-relaxed">
-                                Olá, <strong className="text-slate-900 font-bold">{simulatedNotification.userName}</strong>!<br /><br />
-                                Sua senha foi redefinida com sucesso pelo nosso Gestor Administrativo.<br /><br />
-                                Senha temporária padrão de acesso:<br />
-                                👉 <strong className="bg-[#f0fdf4] border border-emerald-300 rounded px-1.5 py-0.5 text-rose-700 font-mono font-black text-[12px]">123456</strong><br /><br />
-                                ⚠️ <strong>Alteração obrigatória</strong>: Por favor, altere sua senha de segurança no menu do perfil imediatamente após realizar o seu login para sua privacidade de acordo com a LGPD.<br /><br />
-                                <em>Disparo automático de utilidade.</em>
-                              </p>
-                              <span className="text-[8px] text-slate-400 font-bold block text-right mt-1.5">WhatsApp Oficial • Hoje</span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <button
-                          onClick={() => {
-                            const text = `Araçatuba Serviços de Manutenção: Olá ${simulatedNotification.userName}! Sua senha de acesso provisória foi redefinida para "123456". Altere-a imediatamente após realizar o login para manter seus dados seguros em conformidade com o sigilo da LGPD.`;
-                            navigator.clipboard.writeText(text);
-                            setCopiedWhatsApp(true);
-                            setTimeout(() => setCopiedWhatsApp(false), 2000);
-                          }}
-                          className={`w-full py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider leading-none flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                            copiedWhatsApp 
-                              ? "bg-slate-800 text-emerald-400 border border-slate-800" 
-                              : "bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-500/25 shadow-md active:translate-y-[1px]"
-                          }`}
-                        >
-                          {copiedWhatsApp ? (
-                            <>
-                              <CheckCircle className="w-4 h-4 text-emerald-400" />
-                              Copiado para Área de Transferência!
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-4 h-4" />
-                              Copiar Texto WhatsApp
-                            </>
-                          )}
-                        </button>
-                      </div>
-
-                      {/* Email Simulation Column */}
-                      <div className="bg-indigo-950/5 border border-indigo-200/40 rounded-2xl p-4 sm:p-5 flex flex-col justify-between space-y-4">
-                        <div className="space-y-3.5">
-                          <div className="flex items-center justify-between border-b border-indigo-200/20 pb-2.5">
-                            <div className="flex items-center gap-2">
-                              <Mail className="w-4.5 h-4.5 text-indigo-600" />
-                              <span className="font-black text-slate-855 text-[11px] uppercase tracking-wider">E-mail Corporativo</span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-[8px] bg-emerald-100 text-emerald-800 border border-emerald-200 font-extrabold px-1.5 py-0.5 rounded flex items-center gap-0.5 shrink-0" title={`Enviado via servidor SMTP: ${smtpSettings.host}`}>
-                                SMTP: {smtpSettings.host}
-                              </span>
-                              <span className="text-[10px] bg-indigo-100 text-indigo-850 font-bold px-2.5 py-0.5 rounded-full font-mono shrink-0 truncate max-w-[150px]" title={simulatedNotification.email}>{simulatedNotification.email}</span>
-                            </div>
-                          </div>
-
-                          {/* Email Box Visual */}
-                          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm min-h-[220px] text-left text-[11px] text-slate-700 leading-relaxed font-sans space-y-3">
-                            <div className="border-b border-slate-100 pb-2 space-y-1">
-                              <div><strong className="text-slate-400 font-bold uppercase text-[9px] block">De:</strong> {smtpSettings.senderAddress}</div>
-                              <div><strong className="text-slate-400 font-bold uppercase text-[9px] block">Para:</strong> {simulatedNotification.email}</div>
-                              <div><strong className="text-slate-400 font-bold uppercase text-[9px] block">Assunto:</strong> 🔒 Redefinição de Senha e Ativação de Conta - Araçatuba Serviços</div>
-                            </div>
-                            
-                            <div className="space-y-2">
-                              <p>Prezado(a) <strong className="text-slate-900 font-bold">{simulatedNotification.userName}</strong>,</p>
-                              <p>Sua conta no portal de triagem e ordem de serviços de manutenção foi restaurada com sucesso.</p>
-                              <div className="bg-slate-50 border border-slate-150 rounded-lg p-3 space-y-1 font-mono text-[10.5px] border-l-4 border-indigo-500">
-                                <div><strong>Login</strong>: CPF cadastrado</div>
-                                <div><strong>Senha Provisória</strong>: <span className="font-extrabold text-red-650 text-xs">123456</span></div>
-                              </div>
-                              <p className="text-slate-500 text-[10px] leading-normal font-sans">
-                                *Aviso de Privacidade: Ao efetuar o login com a senha provisória padrão, altere-a no menu de alteração de senha no canto superior direito para assegurar a sua total privacidade de acordo com a LGPD.*
-                              </p>
-                            </div>
-                          </div>
-                        </div>
-
-                        <button
-                          onClick={() => {
-                            const text = `Assunto: Redefinição de Senha Araçatuba Serviços\nPrezado(a) ${simulatedNotification.userName},\nSua conta do portal foi reativada com sucesso.\n\nUse as seguintes credenciais:\n- Senha Provisória: 123456\n\nAltere sua senha no primeiro login para manter sua privacidade de acordo com a LGPD.`;
-                            navigator.clipboard.writeText(text);
-                            setCopiedEmail(true);
-                            setTimeout(() => setCopiedEmail(false), 2000);
-                          }}
-                          className={`w-full py-2.5 rounded-xl text-xs font-bold uppercase tracking-wider leading-none flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                            copiedEmail 
-                              ? "bg-slate-800 text-indigo-400 border border-slate-800" 
-                              : "bg-slate-900 hover:bg-slate-800 text-white border border-slate-750 shadow-md active:translate-y-[1px]"
-                          }`}
-                        >
-                          {copiedEmail ? (
-                            <>
-                              <CheckCircle className="w-4 h-4 text-indigo-400" />
-                              Copiado para Área de Transferência!
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-4 h-4" />
-                              Copiar Dados do Email
-                            </>
-                          )}
-                        </button>
-                      </div>
-
-                    </div>
+                  <div className="rounded-lg bg-slate-100 dark:bg-slate-800 p-3 font-mono text-sm break-all select-all">{activationTokenDialog.token}</div>
+                  <p className="text-xs text-slate-500">Expira em {new Date(activationTokenDialog.expiresAt).toLocaleString()} e não define uma senha por si só.</p>
+                  <p className="text-xs text-amber-700 dark:text-amber-400">Não envie este token por canal não verificado. O usuário deverá informar o CPF e escolher uma nova senha na tela de recuperação.</p>
+                  <div className="flex justify-end">
+                    <button onClick={() => setActivationTokenDialog(null)} className="px-4 py-2 rounded-lg bg-slate-900 text-white text-sm font-semibold">Fechar</button>
                   </div>
-
-                  {/* Modal Footer */}
-                  <div className="px-6 py-4 bg-slate-100 border-t border-slate-200 flex items-center justify-end shrink-0 gap-3">
-                    <button
-                      onClick={() => {
-                        setSimulatedNotification(null);
-                        setCopiedWhatsApp(false);
-                        setCopiedEmail(false);
-                      }}
-                      className="px-6 py-3 bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-xs uppercase tracking-wider rounded-xl transition-all shadow-md active:translate-y-[1px] cursor-pointer"
-                    >
-                      Processar & Fechar Simulador
-                    </button>
-                  </div>
-
                 </div>
               </div>
             )}
-
           </motion.div>
         </AnimatePresence>
       </main>
