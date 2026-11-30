@@ -32,6 +32,9 @@ import {
   getUserByUid,
   upsertUser,
   getUserAuthByDocument,
+  getUserAuthByUid,
+  hasConfiguredDbAdminPassword,
+  claimInitialAdminPassword,
   setUserPasswordHash,
   recordRevocationInDb,
   createPasswordResetToken,
@@ -724,6 +727,118 @@ app.post("/api/auth/verify-admin", adminLoginRateLimiter, (req, res) => {
   }
 });
 
+// Consulta o estado de configuração da credencial administrativa (sem expor segredos/hashes)
+app.get("/api/auth/admin/status", async (_req, res) => {
+  try {
+    const envConfigured = Boolean(process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim() !== "");
+    if (envConfigured) {
+      return res.json({ configured: true, mode: "env" });
+    }
+    const dbConfigured = await hasConfiguredDbAdminPassword();
+    return res.json({
+      configured: dbConfigured,
+      mode: dbConfigured ? "database" : "unconfigured"
+    });
+  } catch (error) {
+    console.error("Erro ao verificar status administrativo:", error);
+    return res.status(500).json({ configured: false, mode: "unconfigured" });
+  }
+});
+
+// Bootstrap único de primeiro acesso do Administrador Mestre quando ADMIN_PASSWORD não foi configurada
+app.post("/api/auth/admin/claim-password", adminLoginRateLimiter, async (req, res) => {
+  try {
+    const serverAdminPass = process.env.ADMIN_PASSWORD?.trim();
+    if (serverAdminPass) {
+      return res.status(403).json({
+        success: false,
+        message: "A senha de administrador já é controlada pela variável ADMIN_PASSWORD no servidor."
+      });
+    }
+
+    const alreadyConfigured = await hasConfiguredDbAdminPassword();
+    if (alreadyConfigured) {
+      return res.status(409).json({
+        success: false,
+        message: "A senha inicial de administrador já foi configurada. Faça login normalmente."
+      });
+    }
+
+    const { document, password } = req.body || {};
+    const normalizedDoc = (document || "").toString().replace(/\D/g, "");
+    if (normalizedDoc !== "36911121884") {
+      return res.status(403).json({
+        success: false,
+        message: "Somente o CPF do Administrador Mestre autorizado pode realizar o primeiro acesso."
+      });
+    }
+
+    if (!password || typeof password !== "string" || password.length < 6) {
+      return res.status(400).json({
+        success: false,
+        message: "A senha inicial de administrador deve possuir pelo menos 6 caracteres."
+      });
+    }
+
+    const hash = await argon2.hash(password, {
+      type: argon2.argon2id,
+      memoryCost: 19456,
+      timeCost: 2,
+      parallelism: 1
+    });
+
+    const claimed = await claimInitialAdminPassword(normalizedDoc, hash);
+    if (!claimed.success || !claimed.uid) {
+      if (claimed.reason === "already_claimed") {
+        return res.status(409).json({
+          success: false,
+          message: "A senha inicial de administrador já foi reivindicada. Faça login normalmente."
+        });
+      }
+      return res.status(500).json({
+        success: false,
+        message: "Não foi possível gravar a senha inicial do administrador no PostgreSQL."
+      });
+    }
+
+    await insertSystemLog({
+      id: `log-admin-claim-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`,
+      timestamp: new Date().toISOString(),
+      action: "Configuração Inicial de Administrador",
+      details: `Credencial inicial de administrador configurada com Argon2id no PostgreSQL para ${claimed.uid}.`,
+      category: "sistema"
+    });
+
+    const adminUser = {
+      id: claimed.uid,
+      name: claimed.name || "Willian C. Lima",
+      document: claimed.document || "369.111.218-84",
+      userType: "admin"
+    };
+
+    const token = signServerSessionToken({
+      uid: claimed.uid,
+      email: claimed.email || "willianclima@gmail.com",
+      name: adminUser.name,
+      document: adminUser.document,
+      role: "admin"
+    });
+
+    return res.status(201).json({
+      success: true,
+      token,
+      user: adminUser,
+      message: "Senha inicial de administrador configurada com sucesso!"
+    });
+  } catch (error) {
+    console.error("Erro em claim-password do administrador:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Erro interno ao configurar a senha inicial do administrador."
+    });
+  }
+});
+
 // Endpoint unificado de autenticação no backend (Argon2id + rate limiter + timing-safe)
 app.post("/api/auth/login", userLoginRateLimiter, async (req, res) => {
   try {
@@ -740,33 +855,61 @@ app.post("/api/auth/login", userLoginRateLimiter, async (req, res) => {
     // 1. Canal de Administrador Mestre
     const allowedAdminCpfs = ["36911121884", "99999999999"];
     if (allowedAdminCpfs.includes(normalizedDoc)) {
-      const serverAdminPass = process.env.ADMIN_PASSWORD;
-      if (!serverAdminPass || serverAdminPass.trim() === "") {
-        return res.status(503).json({
-          success: false,
-          message: "Autenticação administrativa desativada temporariamente: credenciais não configuradas no servidor."
+      const serverAdminPass = process.env.ADMIN_PASSWORD?.trim();
+      if (serverAdminPass) {
+        const passBuf = Buffer.from(password);
+        const expectedBuf = Buffer.from(serverAdminPass);
+        if (passBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(passBuf, expectedBuf)) {
+          return res.status(401).json({ success: false, message: "CPF ou senha incorretos." });
+        }
+
+        const adminUser = {
+          id: "gestor-admin",
+          name: "Willian C. Lima",
+          document: normalizedDoc === "36911121884" ? "369.111.218-84" : "999.999.999-99",
+          userType: "admin"
+        };
+        const token = signServerSessionToken({
+          uid: "gestor-admin",
+          email: "willianclima@gmail.com",
+          name: adminUser.name,
+          document: adminUser.document,
+          role: "admin"
         });
-      }
-      const passBuf = Buffer.from(password);
-      const expectedBuf = Buffer.from(serverAdminPass);
-      if (passBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(passBuf, expectedBuf)) {
-        return res.status(401).json({ success: false, message: "CPF ou senha incorretos." });
+        return res.json({ success: true, token, user: adminUser });
       }
 
-      const adminUser = {
-        id: "gestor-admin",
-        name: "Willian C. Lima",
-        document: normalizedDoc === "36911121884" ? "369.111.218-84" : "999.999.999-99",
-        userType: "admin"
-      };
-      const token = signServerSessionToken({
-        uid: "gestor-admin",
-        email: "willianclima@gmail.com",
-        name: adminUser.name,
-        document: adminUser.document,
-        role: "admin"
+      // Fallback gerenciado via banco de dados (quando ADMIN_PASSWORD não está definida em Secrets)
+      const dbAdmin = await getUserAuthByDocument(normalizedDoc);
+      if (dbAdmin && dbAdmin.passwordHash) {
+        if (["bloqueado", "desativado", "inativo", "suspenso"].includes(dbAdmin.status)) {
+          return res.status(403).json({ success: false, message: "Acesso bloqueado: Esta conta está inativa ou suspensa pela administração." });
+        }
+        const isValidDbAdmin = await argon2.verify(dbAdmin.passwordHash, password);
+        if (!isValidDbAdmin) {
+          return res.status(401).json({ success: false, message: "CPF ou senha incorretos." });
+        }
+        const adminUser = {
+          id: dbAdmin.uid,
+          name: dbAdmin.name || "Willian C. Lima",
+          document: normalizedDoc === "36911121884" ? "369.111.218-84" : "999.999.999-99",
+          userType: dbAdmin.role || "admin"
+        };
+        const token = signServerSessionToken({
+          uid: dbAdmin.uid,
+          email: dbAdmin.email || "willianclima@gmail.com",
+          name: adminUser.name,
+          document: adminUser.document,
+          role: adminUser.userType
+        });
+        return res.json({ success: true, token, user: adminUser });
+      }
+
+      return res.status(503).json({
+        success: false,
+        code: "ADMIN_UNCONFIGURED",
+        message: "Autenticação administrativa ainda não configurada. Defina a senha inicial de administrador ou configure ADMIN_PASSWORD no servidor."
       });
-      return res.json({ success: true, token, user: adminUser });
     }
 
     // 2. Consulta de Usuário no PostgreSQL
@@ -1028,12 +1171,104 @@ app.post("/api/auth/redeem-activation-token", userLoginRateLimiter, async (req, 
   }
 });
 
+// Consulta se o usuário autenticado já possui senha cadastrada no PostgreSQL ou se é controlado via Secrets
+app.get("/api/auth/password-status", requireAuth as any, async (req: AuthRequest, res) => {
+  try {
+    const envAdminSet = Boolean(process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim() !== "");
+    const normalizedDoc = (req.user?.document || "").replace(/\D/g, "");
+    const isMasterAdmin =
+      req.user?.uid === "gestor-admin" ||
+      (req.user?.role === "admin" &&
+        (normalizedDoc === "36911121884" ||
+          normalizedDoc === "99999999999" ||
+          req.user?.email?.toLowerCase() === "willianclima@gmail.com"));
+
+    if (isMasterAdmin && envAdminSet) {
+      return res.json({
+        hasPassword: true,
+        managedByEnv: true,
+        canChangeInApp: false
+      });
+    }
+
+    const existing = await getUserAuthByUid(req.user!.uid);
+    return res.json({
+      hasPassword: Boolean(existing?.passwordHash),
+      managedByEnv: false,
+      canChangeInApp: true
+    });
+  } catch (error) {
+    console.error("Erro em password-status:", error);
+    return res.status(500).json({ error: "Erro interno ao consultar status de senha." });
+  }
+});
+
 // Endpoint seguro para redefinição/atualização de senha no backend com Argon2id
 app.post("/api/auth/set-password", requireAuth as any, async (req: AuthRequest, res) => {
   try {
-    const { newPassword } = req.body || {};
+    const { currentPassword, newPassword } = req.body || {};
+    const envAdminSet = Boolean(process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim() !== "");
+    const normalizedDoc = (req.user?.document || "").replace(/\D/g, "");
+    const isMasterAdmin =
+      req.user?.uid === "gestor-admin" ||
+      (req.user?.role === "admin" &&
+        (normalizedDoc === "36911121884" ||
+          normalizedDoc === "99999999999" ||
+          req.user?.email?.toLowerCase() === "willianclima@gmail.com"));
+
+    if (isMasterAdmin && envAdminSet) {
+      return res.status(409).json({
+        error:
+          "A senha do Administrador Mestre está fixada pelo segredo ADMIN_PASSWORD em Configurações → Secrets no servidor. Para alterá-la, atualize ou remova ADMIN_PASSWORD em Secrets."
+      });
+    }
+
     if (!newPassword || typeof newPassword !== "string" || newPassword.length < 6) {
       return res.status(400).json({ error: "A nova senha deve ter no mínimo 6 caracteres." });
+    }
+
+    let existing = await getUserAuthByUid(req.user!.uid);
+
+    if (!existing && req.user!.authType === "firebase") {
+      const isMasterEmail = req.user!.email?.toLowerCase() === "willianclima@gmail.com";
+      await upsertUser({
+        uid: req.user!.uid,
+        email: req.user!.email || "",
+        name: req.user!.name || (isMasterEmail ? "Willian C. Lima" : "Usuário"),
+        document: req.user!.document || (isMasterEmail ? "369.111.218-84" : ""),
+        userType: req.user!.role || "requisitante",
+        status: "ativo"
+      });
+      existing = await getUserAuthByUid(req.user!.uid);
+    }
+
+    if (!existing) {
+      return res.status(404).json({ error: "Usuário não encontrado para atualização de credenciais." });
+    }
+
+    if (existing.passwordHash) {
+      if (!currentPassword || typeof currentPassword !== "string") {
+        return res.status(400).json({ error: "Informe sua senha atual para confirmar a alteração." });
+      }
+      const currentValid = await argon2.verify(existing.passwordHash, currentPassword);
+      if (!currentValid) {
+        return res.status(401).json({ error: "A senha atual informada está incorreta." });
+      }
+    }
+
+    // Garante que o administrador mestre autenticado via Google tenha seu CPF vinculado para login por CPF+senha
+    if (
+      req.user!.email?.toLowerCase() === "willianclima@gmail.com" &&
+      (!existing.document || existing.document.replace(/\D/g, "") === "")
+    ) {
+      await upsertUser({
+        uid: existing.uid,
+        email: existing.email,
+        name: existing.name || "Willian C. Lima",
+        document: "369.111.218-84",
+        userType: "admin",
+        status: "ativo"
+      });
     }
 
     const hash = await argon2.hash(newPassword, {
@@ -1048,7 +1283,22 @@ app.post("/api/auth/set-password", requireAuth as any, async (req: AuthRequest, 
       return res.status(404).json({ error: "Usuário não encontrado para atualização de credenciais." });
     }
 
-    res.json({ success: true, message: "Senha criptografada com Argon2id atualizada com sucesso no PostgreSQL." });
+    let freshToken: string | undefined;
+    if (req.user!.authType === "server_session") {
+      freshToken = signServerSessionToken({
+        uid: req.user!.uid,
+        email: existing.email || req.user!.email,
+        name: existing.name || req.user!.name,
+        document: existing.document || req.user!.document,
+        role: req.user!.role
+      });
+    }
+
+    res.json({
+      success: true,
+      ...(freshToken ? { token: freshToken } : {}),
+      message: "Senha criptografada com Argon2id atualizada com sucesso no PostgreSQL."
+    });
   } catch (error: any) {
     console.error("Erro ao atualizar senha no PostgreSQL:", error);
     res.status(500).json({ error: "Erro interno ao atualizar credenciais." });

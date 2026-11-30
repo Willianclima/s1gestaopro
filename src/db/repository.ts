@@ -743,6 +743,133 @@ export async function setUserPasswordHash(uid: string, passwordHash: string): Pr
   }
 }
 
+export async function getUserAuthByUid(uid: string): Promise<{
+  uid: string;
+  passwordHash: string | null;
+  role: string;
+  name: string;
+  email: string;
+  document: string;
+  status: string;
+  forcePasswordChange: boolean;
+} | null> {
+  try {
+    const rows = await db.select().from(users).where(eq(users.uid, uid));
+    if (rows.length === 0) return null;
+    const matched = rows[0];
+    return {
+      uid: matched.uid,
+      passwordHash: matched.passwordHash || null,
+      role: matched.userType || "requisitante",
+      name: matched.name || "",
+      email: matched.email || "",
+      document: matched.document || "",
+      status: matched.status || "ativo",
+      forcePasswordChange: matched.forcePasswordChange ?? false
+    };
+  } catch (err) {
+    console.error("Database error in getUserAuthByUid:", err);
+    return null;
+  }
+}
+
+export async function hasConfiguredDbAdminPassword(): Promise<boolean> {
+  try {
+    const rows = await db.select().from(users);
+    return rows.some((u) => {
+      const normalizedDoc = (u.document || "").replace(/\D/g, "");
+      const isAdminAccount = u.userType === "admin" || normalizedDoc === "36911121884" || normalizedDoc === "99999999999";
+      const isInactive = ["bloqueado", "desativado", "inativo", "suspenso"].includes(u.status || "ativo");
+      return isAdminAccount && !isInactive && Boolean(u.passwordHash && u.passwordHash.trim() !== "");
+    });
+  } catch (err) {
+    console.error("Database error in hasConfiguredDbAdminPassword:", err);
+    return false;
+  }
+}
+
+export async function claimInitialAdminPassword(
+  document: string,
+  passwordHash: string
+): Promise<{ success: boolean; reason?: "already_claimed" | "db_error"; uid?: string; name?: string; email?: string; document?: string }> {
+  try {
+    const normalizedDoc = document.replace(/\D/g, "");
+    const formattedDoc = normalizedDoc === "36911121884" ? "369.111.218-84" : normalizedDoc;
+
+    return await db.transaction(async (tx) => {
+      const rows = await tx.select().from(users);
+      const alreadyClaimed = rows.some((u) => {
+        const uDoc = (u.document || "").replace(/\D/g, "");
+        const isAdminAccount = u.userType === "admin" || uDoc === "36911121884" || uDoc === "99999999999";
+        const isInactive = ["bloqueado", "desativado", "inativo", "suspenso"].includes(u.status || "ativo");
+        return isAdminAccount && !isInactive && Boolean(u.passwordHash && u.passwordHash.trim() !== "");
+      });
+
+      if (alreadyClaimed) {
+        return { success: false, reason: "already_claimed" };
+      }
+
+      const existingAdmin = rows.find((u) => {
+        const uDoc = (u.document || "").replace(/\D/g, "");
+        return uDoc === normalizedDoc || (u.email || "").toLowerCase() === "willianclima@gmail.com";
+      });
+
+      if (existingAdmin) {
+        const updated = await tx
+          .update(users)
+          .set({
+            passwordHash,
+            forcePasswordChange: false,
+            userType: "admin",
+            status: "ativo",
+            document: existingAdmin.document || formattedDoc,
+            name: existingAdmin.name || "Willian C. Lima",
+            email: existingAdmin.email || "willianclima@gmail.com"
+          })
+          .where(eq(users.uid, existingAdmin.uid))
+          .returning();
+
+        const row = updated[0];
+        return {
+          success: true,
+          uid: row.uid,
+          name: row.name || "Willian C. Lima",
+          email: row.email || "willianclima@gmail.com",
+          document: row.document || formattedDoc
+        };
+      }
+
+      const targetUid = `admin-master-${normalizedDoc}`;
+      const inserted = await tx
+        .insert(users)
+        .values({
+          uid: targetUid,
+          email: "willianclima@gmail.com",
+          name: "Willian C. Lima",
+          document: formattedDoc,
+          userType: "admin",
+          status: "ativo",
+          passwordHash,
+          forcePasswordChange: false,
+          data: {}
+        })
+        .returning();
+
+      const row = inserted[0];
+      return {
+        success: true,
+        uid: row.uid,
+        name: row.name || "Willian C. Lima",
+        email: row.email || "willianclima@gmail.com",
+        document: row.document || formattedDoc
+      };
+    });
+  } catch (err) {
+    console.error("Database error in claimInitialAdminPassword:", err);
+    return { success: false, reason: "db_error" };
+  }
+}
+
 export async function getUserAuthByDocument(document: string): Promise<{
   uid: string;
   passwordHash: string | null;
@@ -756,8 +883,15 @@ export async function getUserAuthByDocument(document: string): Promise<{
     const normalizedDoc = document.replace(/\D/g, "");
     if (!normalizedDoc) return null;
     const rows = await db.select().from(users);
-    const matched = rows.find(u => (u.document || "").replace(/\D/g, "") === normalizedDoc);
-    if (!matched) return null;
+    const matchingRows = rows.filter(u => (u.document || "").replace(/\D/g, "") === normalizedDoc);
+    if (matchingRows.length === 0) return null;
+
+    // Prioriza conta ativa que já possua hash Argon2id cadastrado
+    const matched =
+      matchingRows.find(u => !["bloqueado", "desativado", "inativo", "suspenso"].includes(u.status || "ativo") && Boolean(u.passwordHash)) ||
+      matchingRows.find(u => Boolean(u.passwordHash)) ||
+      matchingRows[0];
+
     return {
       uid: matched.uid,
       passwordHash: matched.passwordHash || null,

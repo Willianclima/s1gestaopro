@@ -37,7 +37,7 @@ import { validateCPFAlgorithm, validateCPFWithGemini, CpfValidationResult } from
 
 import { 
   BarChart, Users, ClipboardList, Calendar, Sparkles, Wrench, Search,
-  Settings, HelpCircle, LogOut, Menu, X, ShieldCheck, CheckCircle, Activity, FileText, Lock,
+  Settings, HelpCircle, LogOut, Menu, X, ShieldCheck, CheckCircle, Activity, FileText, Lock, Key,
   Mail, Smartphone, Send, Copy, AlertTriangle, Bell, BellOff, Download, WifiOff,
   ChevronDown, ChevronRight, Folder, User, Sun, Moon, Monitor, TrendingUp, MapPin, RefreshCw, Navigation,
   List, LayoutGrid, SlidersHorizontal
@@ -540,22 +540,103 @@ export default function App() {
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
   const [changePasswordError, setChangePasswordError] = useState("");
   const [changePasswordSuccess, setChangePasswordSuccess] = useState("");
+  const [isChangingPassword, setIsChangingPassword] = useState(false);
+  const [passwordStatus, setPasswordStatus] = useState<{
+    loading: boolean;
+    hasPassword: boolean;
+    managedByEnv: boolean;
+    canChangeInApp: boolean;
+  }>({
+    loading: false,
+    hasPassword: true,
+    managedByEnv: false,
+    canChangeInApp: true
+  });
 
-  // Forgot Password / Password Recovery states
+  // Admin First-Run Configuration Status (env | database | unconfigured)
+  const [adminAuthMode, setAdminAuthMode] = useState<"loading" | "env" | "database" | "unconfigured">("loading");
+  const [claimAdminMode, setClaimAdminMode] = useState(false);
+  const [claimAdminDoc, setClaimAdminDoc] = useState("369.111.218-84");
+  const [claimAdminPassword, setClaimAdminPassword] = useState("");
+  const [claimAdminConfirmPassword, setClaimAdminConfirmPassword] = useState("");
+  const [claimAdminError, setClaimAdminError] = useState("");
+  const [isClaimingAdmin, setIsClaimingAdmin] = useState(false);
+
+  // Forgot Password / Activation Token Recovery states
   const [forgotPasswordModalOpen, setForgotPasswordModalOpen] = useState(false);
-  const [resetStep, setResetStep] = useState<"cpf" | "otp" | "new_password">("cpf");
+  const [resetStep, setResetStep] = useState<"cpf" | "token">("cpf");
   const [resetCpf, setResetCpf] = useState("");
-  const [resetEmail, setResetEmail] = useState("");
-  const [resetUser, setResetUser] = useState<any | null>(null);
-  const [resetUserType, setResetUserType] = useState<"admin" | "client" | "professional" | null>(null);
-  const [resetOtp, setResetOtp] = useState("");
-  const [generatedOtp, setGeneratedOtp] = useState("");
+  const [activationTokenInput, setActivationTokenInput] = useState("");
   const [newResetPassword, setNewResetPassword] = useState("");
   const [confirmNewResetPassword, setConfirmNewResetPassword] = useState("");
   const [resetError, setResetError] = useState("");
+  const [resetInfo, setResetInfo] = useState("");
   const [resetSuccess, setResetSuccess] = useState("");
   const [isSendingEmail, setIsSendingEmail] = useState(false);
-  const [showSimulatedEmailMessage, setShowSimulatedEmailMessage] = useState(false);
+  const [isRedeemingToken, setIsRedeemingToken] = useState(false);
+
+  // Consulta o modo de autenticação administrativa ao exibir a tela de login
+  useEffect(() => {
+    if (currentUser) return;
+    let cancelled = false;
+    setAdminAuthMode("loading");
+    fetch("/api/auth/admin/status")
+      .then((res) => res.json())
+      .then((data) => {
+        if (cancelled) return;
+        const mode = data?.mode;
+        if (mode === "env" || mode === "database" || mode === "unconfigured") {
+          setAdminAuthMode(mode);
+          if (mode !== "unconfigured") {
+            setClaimAdminMode(false);
+          }
+        } else {
+          setAdminAuthMode("database");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setAdminAuthMode("database");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser]);
+
+  // Consulta o status real da senha no servidor ao abrir o modal de perfil/alteração de senha
+  useEffect(() => {
+    if (!currentUser || (!isChangePasswordOpen && !showPasswordSection)) return;
+    let cancelled = false;
+    setPasswordStatus((prev) => ({ ...prev, loading: true }));
+    fetch("/api/auth/password-status", {
+      headers: getApiAuthHeaders()
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error("Falha ao consultar status da senha");
+        return res.json();
+      })
+      .then((data) => {
+        if (cancelled) return;
+        setPasswordStatus({
+          loading: false,
+          hasPassword: Boolean(data.hasPassword),
+          managedByEnv: Boolean(data.managedByEnv),
+          canChangeInApp: data.canChangeInApp !== false
+        });
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setPasswordStatus({
+            loading: false,
+            hasPassword: true,
+            managedByEnv: false,
+            canChangeInApp: true
+          });
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser, isChangePasswordOpen, showPasswordSection]);
 
   // Password Reset Notification Simulator Overlay (LGPD)
   const [simulatedNotification, setSimulatedNotification] = useState<{
@@ -2474,6 +2555,12 @@ export default function App() {
         toastSuccess(`Seja bem-vindo, ${loggedUser.name}!`, "Acesso Autorizado");
         return;
       } else {
+        if (res.status === 503 && data?.code === "ADMIN_UNCONFIGURED") {
+          setAdminAuthMode("unconfigured");
+          setClaimAdminMode(true);
+          setClaimAdminDoc("369.111.218-84");
+          setClaimAdminError("");
+        }
         const errMsg = data.message || "CPF ou senha incorretos.";
         setLoginError(`⚠️ ${errMsg}`);
         toastError(errMsg, "Falha de Autenticação");
@@ -2488,6 +2575,61 @@ export default function App() {
     }
   };
 
+  // First-Run Master Admin Password Setup Handler (when ADMIN_PASSWORD env is unset)
+  const handleClaimInitialAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setClaimAdminError("");
+
+    const normalizedDoc = claimAdminDoc.replace(/\D/g, "");
+    if (normalizedDoc !== "36911121884") {
+      setClaimAdminError("Somente o CPF do Administrador Mestre autorizado pode configurar a senha inicial.");
+      return;
+    }
+    if (!claimAdminPassword || claimAdminPassword.length < 6) {
+      setClaimAdminError("A senha inicial deve possuir no mínimo 6 caracteres.");
+      return;
+    }
+    if (claimAdminPassword !== claimAdminConfirmPassword) {
+      setClaimAdminError("As senhas digitadas não coincidem.");
+      return;
+    }
+
+    setIsClaimingAdmin(true);
+    try {
+      const res = await fetch("/api/auth/admin/claim-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          document: normalizedDoc,
+          password: claimAdminPassword
+        })
+      });
+      const data = await res.json();
+      if (res.ok && data.success && data.user) {
+        if (data.token) {
+          setAuthToken(data.token);
+        }
+        const loggedUser: CurrentUser = data.user;
+        setCurrentUser(loggedUser);
+        localStorage.setItem("service_mgt_logged_user", JSON.stringify(loggedUser));
+        setAdminAuthMode("database");
+        setClaimAdminMode(false);
+        setClaimAdminPassword("");
+        setClaimAdminConfirmPassword("");
+        setClaimAdminError("");
+        setLoginError("");
+        setActiveTab("dashboard");
+        toastSuccess("Senha de administrador configurada e sessão iniciada!", "Administrador Configurado");
+      } else {
+        setClaimAdminError(data.message || "Não foi possível configurar a senha inicial de administrador.");
+      }
+    } catch {
+      setClaimAdminError("Erro de comunicação com o servidor ao configurar a senha inicial.");
+    } finally {
+      setIsClaimingAdmin(false);
+    }
+  };
+
   // Google Workspace Authentication & Account Provisioning Handler
   const handleGoogleWorkspaceAuth = async () => {
     setIsGoogleLoading(true);
@@ -2498,6 +2640,10 @@ export default function App() {
         throw new Error("Não foi possível obter dados da conta Google.");
       }
       const { user } = res;
+      const idToken = await user.getIdToken().catch(() => "");
+      if (idToken) {
+        setAuthToken(idToken);
+      }
       const googleEmail = user.email || "";
       const googleName = user.displayName || (googleEmail ? googleEmail.split("@")[0] : "Usuário Google");
       const googlePhoto = user.photoURL || "";
@@ -2507,7 +2653,7 @@ export default function App() {
       const ADMIN_EMAILS = ["willianclima@gmail.com"];
       if (ADMIN_EMAILS.includes(googleEmail.toLowerCase())) {
         const adminUser: CurrentUser = {
-          id: "gestor-admin",
+          id: res.profile?.uid || googleUid,
           name: googleName || "Willian C. Lima",
           document: "369.111.218-84",
           userType: "admin",
@@ -2784,19 +2930,26 @@ export default function App() {
     toastInfo("Cadastro e solicitação de teste sob análise do Administrador.", "Aguardando Autorização");
   };
 
-  // self-change password handler
+  // self-change password handler (Argon2id via PostgreSQL)
   const handleChangePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!currentUser) return;
     setChangePasswordError("");
     setChangePasswordSuccess("");
 
-    if (!currentPassword) {
+    if (passwordStatus.managedByEnv) {
+      setChangePasswordError(
+        "A senha do Administrador Mestre está controlada pelo segredo ADMIN_PASSWORD em Configurações → Secrets no servidor."
+      );
+      return;
+    }
+
+    if (passwordStatus.hasPassword && !currentPassword) {
       setChangePasswordError("Sua senha atual é obrigatória.");
       return;
     }
-    if (newPassword.length < 3) {
-      setChangePasswordError("A nova senha deve ter no mínimo 3 caracteres.");
+    if (newPassword.length < 6) {
+      setChangePasswordError("A nova senha deve ter no mínimo 6 caracteres.");
       return;
     }
     if (newPassword !== confirmNewPassword) {
@@ -2804,141 +2957,103 @@ export default function App() {
       return;
     }
 
+    setIsChangingPassword(true);
     try {
+      const payload: { currentPassword?: string; newPassword: string } = { newPassword };
+      if (passwordStatus.hasPassword) {
+        payload.currentPassword = currentPassword;
+      }
+
       const res = await fetch("/api/auth/set-password", {
         method: "POST",
         headers: getApiAuthHeaders(),
-        body: JSON.stringify({ newPassword })
+        body: JSON.stringify(payload)
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
-        setChangePasswordError(data.error || "Não foi possível atualizar a senha no servidor.");
+        setChangePasswordError(data.error || data.message || "Não foi possível atualizar a senha no servidor.");
         return;
+      }
+      if (data.token) {
+        setAuthToken(data.token);
       }
     } catch {
       setChangePasswordError("Erro de comunicação com o servidor ao salvar nova senha.");
       return;
+    } finally {
+      setIsChangingPassword(false);
     }
+
+    setPasswordStatus((prev) => ({ ...prev, hasPassword: true }));
 
     // Record system log as required
     addSystemLog(
       "Atualização de Senha",
-      `O usuário "${currentUser.name}" (${currentUser.userType === "gestor" ? "Gestor" : currentUser.userType === "profissional" ? "Técnico" : "Requisitante"}) alterou sua própria senha de segurança de forma autônoma.`,
+      `O usuário "${currentUser.name}" (${currentUser.userType === "admin" ? "Administrador" : currentUser.userType === "gestor" ? "Gestor" : currentUser.userType === "profissional" ? "Técnico" : "Requisitante"}) alterou sua própria senha de segurança no banco PostgreSQL.`,
       "sistema"
     );
 
-    setChangePasswordSuccess("Sua senha foi alterada com sucesso!");
+    setChangePasswordSuccess("Sua senha foi salva com sucesso no servidor!");
     setCurrentPassword("");
     setNewPassword("");
     setConfirmNewPassword("");
-    toastSuccess("Sua senha foi alterada com sucesso!", "Senha Atualizada");
-    
-    // Close modal after brief delay
+    toastSuccess("Sua senha foi atualizada com sucesso!", "Senha Atualizada");
+
     setTimeout(() => {
       setIsChangePasswordOpen(false);
       setChangePasswordSuccess("");
     }, 2000);
   };
 
-  // Password Recovery Handlers
-  const handleSearchUserForReset = (e: React.FormEvent) => {
+  // Password Recovery / Activation Handlers (Real Backend API)
+  const handleRequestActivationReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setResetError("");
+    setResetInfo("");
+    setResetSuccess("");
+
+    const normalizedCPF = resetCpf.replace(/\D/g, "");
+    if (!normalizedCPF || normalizedCPF.length !== 11) {
+      setResetError("Por favor, informe um CPF válido com 11 dígitos.");
+      return;
+    }
+
+    setIsSendingEmail(true);
+    try {
+      const res = await fetch("/api/auth/request-activation", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ document: normalizedCPF })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setResetError(data.message || "Não foi possível registrar a solicitação.");
+        return;
+      }
+      setResetInfo(
+        data.message ||
+          "Solicitação registrada. Caso possua um token de ativação assistida de 64 caracteres, clique abaixo para informar o token e definir sua nova senha."
+      );
+      toastInfo("Solicitação registrada no servidor.", "Ativação de Senha");
+    } catch {
+      setResetError("Erro de comunicação com o servidor ao registrar solicitação.");
+    } finally {
+      setIsSendingEmail(false);
+    }
+  };
+
+  const handleRedeemActivationToken = async (e: React.FormEvent) => {
     e.preventDefault();
     setResetError("");
     setResetSuccess("");
-    
-    const normalizedCPF = resetCpf.replace(/\D/g, "");
-    if (!normalizedCPF) {
-      setResetError("Por favor, preencha o seu CPF.");
+
+    const cleanToken = activationTokenInput.trim();
+    if (cleanToken.length !== 64) {
+      setResetError("Informe o token completo de 64 caracteres fornecido pela administração.");
       return;
     }
-
-    const activeClients = clients.length > 0 ? clients : INITIAL_CLIENTS;
-    const activeProfs = professionals.length > 0 ? professionals : INITIAL_PROFESSIONALS;
-
-    // Check Fallback Admin first
-    const isAdmin = normalizedCPF === "36911121884" || normalizedCPF === "99999999999" || normalizedCPF === "999" || normalizedCPF === "000";
-    
-    let matchedUser: any = null;
-    let userType: "admin" | "client" | "professional" | null = null;
-    let emailAddress = "";
-
-    if (isAdmin) {
-      matchedUser = {
-        id: "gestor-admin",
-        name: "Willian C. Lima",
-        document: "369.111.218-84"
-      };
-      userType = "admin";
-      emailAddress = "willianCLima@gmail.com";
-    } else {
-      // Check Clients / Requisitantes
-      const clientRecord = activeClients.find(c => c.document.replace(/\D/g, "") === normalizedCPF);
-      if (clientRecord) {
-        matchedUser = clientRecord;
-        userType = "client";
-        emailAddress = clientRecord.email || "";
-      } else {
-        // Check Professionals
-        const profRecord = activeProfs.find(p => p.document && p.document.replace(/\D/g, "") === normalizedCPF);
-        if (profRecord) {
-          matchedUser = profRecord;
-          userType = "professional";
-          emailAddress = profRecord.email || "";
-        }
-      }
-    }
-
-    if (!matchedUser) {
-      setResetError("Documento (CPF) não encontrado na nossa base de dados.");
-      return;
-    }
-
-    if (!emailAddress) {
-      // In case some user doesn't have an email, fallback to a sensible one
-      emailAddress = `${matchedUser.name.toLowerCase().replace(/\s+/g, "")}@gestao.com`;
-    }
-
-    // Generate a 6-digit OTP code
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    setGeneratedOtp(code);
-    setResetUser(matchedUser);
-    setResetUserType(userType);
-    setResetEmail(emailAddress);
-    setIsSendingEmail(true);
-
-    // Simulate sending email via SMTP after brief delay
-    setTimeout(() => {
-      setIsSendingEmail(false);
-      setResetStep("otp");
-      setShowSimulatedEmailMessage(true);
-      toastSuccess(`Código de recuperação enviado para o e-mail: ${emailAddress}`, "E-mail Enviado");
-      
-      // Also write in the system log about the security recovery attempt
-      addSystemLog(
-        "Recuperação de Senha",
-        `Solicitação de token de redefinição de senha via SMTP gerado para CPF ${normalizedCPF} (${matchedUser.name}).`,
-        "sistema"
-      );
-    }, 1200);
-  };
-
-  const handleVerifyOtpSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    setResetError("");
-    if (resetOtp.trim() === generatedOtp) {
-      setResetStep("new_password");
-      setResetOtp("");
-    } else {
-      setResetError("Código de verificação incorreto ou expirado. Revise as informações.");
-    }
-  };
-
-  const handleSaveNewResetPassword = (e: React.FormEvent) => {
-    e.preventDefault();
-    setResetError("");
-
-    if (newResetPassword.length < 3) {
-      setResetError("A nova senha deve ter no mínimo 3 caracteres.");
+    if (newResetPassword.length < 6) {
+      setResetError("A nova senha deve ter no mínimo 6 caracteres.");
       return;
     }
     if (newResetPassword !== confirmNewResetPassword) {
@@ -2946,47 +3061,41 @@ export default function App() {
       return;
     }
 
-    // Persist new password based on user type
-    if (resetUserType === "admin") {
-      localStorage.setItem("admin_custom_password", newResetPassword);
-    } else if (resetUserType === "client") {
-      const activeClients = clients.length > 0 ? clients : INITIAL_CLIENTS;
-      const updated = activeClients.map(c => 
-        c.id === resetUser.id ? { ...c, password: newResetPassword, failedAttempts: 0, blocked: false } : c
-      );
-      updateClientsState(updated);
-    } else if (resetUserType === "professional") {
-      const activeProfs = professionals.length > 0 ? professionals : INITIAL_PROFESSIONALS;
-      const updated = activeProfs.map(p => 
-        p.id === resetUser.id ? { ...p, password: newResetPassword, failedAttempts: 0, blocked: false } : p
-      );
-      updateProfessionalsState(updated);
+    setIsRedeemingToken(true);
+    try {
+      const res = await fetch("/api/auth/redeem-activation-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token: cleanToken,
+          newPassword: newResetPassword
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setResetError(data.message || "Token inválido, expirado ou já utilizado.");
+        return;
+      }
+
+      setResetSuccess(data.message || "Senha redefinida com sucesso! Você já pode fazer login.");
+      toastSuccess("Sua nova senha de acesso está ativa!", "Senha Alterada");
+
+      setTimeout(() => {
+        setForgotPasswordModalOpen(false);
+        setResetStep("cpf");
+        setResetCpf("");
+        setActivationTokenInput("");
+        setNewResetPassword("");
+        setConfirmNewResetPassword("");
+        setResetError("");
+        setResetInfo("");
+        setResetSuccess("");
+      }, 2200);
+    } catch {
+      setResetError("Erro de comunicação com o servidor ao validar token.");
+    } finally {
+      setIsRedeemingToken(false);
     }
-
-    addSystemLog(
-      "Senha Redefinida",
-      `A senha de acesso do usuário "${resetUser.name}" (${resetUserType}) foi alterada com sucesso através do painel de auto-recuperação CPF.`,
-      "sistema"
-    );
-
-    setResetSuccess("Senha redefinida com sucesso! Redirecionando para a tela de login...");
-    toastSuccess("Sua nova senha de acesso está ativa!", "Senha Alterada");
-
-    setTimeout(() => {
-      // Close recovery modal and reset state
-      setForgotPasswordModalOpen(false);
-      setResetStep("cpf");
-      setResetCpf("");
-      setResetEmail("");
-      setResetUser(null);
-      setResetUserType(null);
-      setGeneratedOtp("");
-      setNewResetPassword("");
-      setConfirmNewResetPassword("");
-      setResetError("");
-      setResetSuccess("");
-      setShowSimulatedEmailMessage(false);
-    }, 2500);
   };
 
   // Approve pending client with custom access options (Oficializado no PostgreSQL via API)
@@ -3277,86 +3386,210 @@ export default function App() {
                 </div>
               </div>
 
-              <form 
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleTryLogin(typedDoc, typedPassword);
-                }} 
-                className="space-y-5"
-              >
-                <div>
-                  <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-2">
-                    Informe seu CPF de requisitante / Gestor (Atendimento Prefeitura)
-                  </label>
-                  <div className="relative">
+              {/* Banner de Primeiro Acesso do Administrador Mestre quando ADMIN_PASSWORD não está configurada */}
+              {adminAuthMode === "unconfigured" && (
+                <div className="bg-amber-950/35 border border-amber-500/40 rounded-2xl p-4 space-y-3">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <Key className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        <h4 className="text-xs font-extrabold text-amber-300 uppercase tracking-wider">
+                          Primeiro Acesso do Administrador Mestre
+                        </h4>
+                        <p className="text-[11px] text-slate-300 leading-relaxed mt-0.5">
+                          Nenhuma senha de administrador foi definida ainda neste ambiente publicado. Configure sua senha inicial agora para acessar com CPF e senha.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClaimAdminMode((prev) => !prev);
+                        setClaimAdminError("");
+                      }}
+                      className="shrink-0 bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[10px] uppercase tracking-wider px-3 py-1.5 rounded-xl cursor-pointer transition-all"
+                    >
+                      {claimAdminMode ? "Voltar ao Login" : "Configurar Agora"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {claimAdminMode && adminAuthMode === "unconfigured" ? (
+                <form onSubmit={handleClaimInitialAdminPassword} className="space-y-4 bg-slate-950/80 border border-amber-500/40 rounded-2xl p-5">
+                  <div className="space-y-1 border-b border-slate-800 pb-3">
+                    <h3 className="text-sm font-extrabold text-white flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-amber-400" />
+                      Configurar Senha Inicial do Administrador
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      Esta definição é única, protegida com Argon2id no PostgreSQL e habilita seu acesso imediato.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                      CPF do Administrador Mestre
+                    </label>
                     <input
                       type="text"
                       required
-                      value={typedDoc}
                       maxLength={14}
+                      value={claimAdminDoc}
                       onChange={(e) => {
-                        const formatted = formatOnlyCPF(e.target.value);
-                        setTypedDoc(formatted);
+                        setClaimAdminDoc(formatOnlyCPF(e.target.value));
+                        setClaimAdminError("");
+                      }}
+                      className="w-full text-sm font-semibold border border-slate-800 rounded-xl px-4 py-3 bg-slate-900 text-white focus:outline-none focus:border-amber-500"
+                      placeholder="369.111.218-84"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                      Nova Senha de Administrador (mínimo 6 caracteres)
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={claimAdminPassword}
+                      onChange={(e) => {
+                        setClaimAdminPassword(e.target.value);
+                        setClaimAdminError("");
+                      }}
+                      className="w-full text-sm font-semibold border border-slate-800 rounded-xl px-4 py-3 bg-slate-900 text-white focus:outline-none focus:border-amber-500"
+                      placeholder="Crie uma senha forte (mín. 6 caracteres)"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                      Confirmar Senha Inicial
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      minLength={6}
+                      value={claimAdminConfirmPassword}
+                      onChange={(e) => {
+                        setClaimAdminConfirmPassword(e.target.value);
+                        setClaimAdminError("");
+                      }}
+                      className="w-full text-sm font-semibold border border-slate-800 rounded-xl px-4 py-3 bg-slate-900 text-white focus:outline-none focus:border-amber-500"
+                      placeholder="Repita a senha"
+                    />
+                  </div>
+
+                  {claimAdminError && (
+                    <p className="text-xs text-rose-400 font-bold bg-rose-950/40 p-3 rounded-xl border border-rose-900/30">
+                      ⚠️ {claimAdminError}
+                    </p>
+                  )}
+
+                  <div className="flex gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setClaimAdminMode(false);
+                        setClaimAdminError("");
+                      }}
+                      className="w-1/3 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs uppercase py-3.5 px-4 rounded-xl cursor-pointer transition-all"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isClaimingAdmin}
+                      className="w-2/3 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-extrabold text-xs uppercase tracking-widest py-3.5 px-6 rounded-xl shadow-lg cursor-pointer flex items-center justify-center gap-2 transition-all"
+                    >
+                      <ShieldCheck className="w-4 h-4" />
+                      {isClaimingAdmin ? "Gravando..." : "Salvar e Entrar"}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <form 
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    handleTryLogin(typedDoc, typedPassword);
+                  }} 
+                  className="space-y-5"
+                >
+                  <div>
+                    <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-2">
+                      Informe seu CPF de requisitante / Gestor (Atendimento Prefeitura)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="text"
+                        required
+                        value={typedDoc}
+                        maxLength={14}
+                        onChange={(e) => {
+                          const formatted = formatOnlyCPF(e.target.value);
+                          setTypedDoc(formatted);
+                          setLoginError("");
+                        }}
+                        className="w-full text-base font-semibold border border-slate-800 rounded-2xl px-4 py-3.5 focus:outline-none focus:ring-4 focus:ring-indigo-600/20 focus:border-indigo-500 bg-slate-950 transition-all text-white placeholder-slate-600 tracking-wide font-medium"
+                        placeholder="000.000.000-00"
+                      />
+                      <div className="absolute right-4 top-4 text-indigo-400 text-[10px] font-extrabold font-mono uppercase tracking-wider bg-indigo-950 border border-indigo-900 px-2 py-0.5 rounded-md">
+                        CPF REQUERIDO
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-2">
+                      Senha de Entrada
+                    </label>
+                    <input
+                      type="password"
+                      required
+                      value={typedPassword}
+                      onChange={(e) => {
+                        setTypedPassword(e.target.value);
                         setLoginError("");
                       }}
                       className="w-full text-base font-semibold border border-slate-800 rounded-2xl px-4 py-3.5 focus:outline-none focus:ring-4 focus:ring-indigo-600/20 focus:border-indigo-500 bg-slate-950 transition-all text-white placeholder-slate-600 tracking-wide font-medium"
-                      placeholder="000.000.000-00"
+                      placeholder="Sua senha secreta"
                     />
-                    <div className="absolute right-4 top-4 text-indigo-400 text-[10px] font-extrabold font-mono uppercase tracking-wider bg-indigo-950 border border-indigo-900 px-2 py-0.5 rounded-md">
-                      CPF REQUERIDO
-                    </div>
                   </div>
-                </div>
 
-                <div>
-                  <label className="block text-xs font-bold text-slate-300 uppercase tracking-wider mb-2">
-                    Senha de Entrada
-                  </label>
-                  <input
-                    type="password"
-                    required
-                    value={typedPassword}
-                    onChange={(e) => {
-                      setTypedPassword(e.target.value);
-                      setLoginError("");
-                    }}
-                    className="w-full text-base font-semibold border border-slate-800 rounded-2xl px-4 py-3.5 focus:outline-none focus:ring-4 focus:ring-indigo-600/20 focus:border-indigo-500 bg-slate-950 transition-all text-white placeholder-slate-600 tracking-wide font-medium"
-                    placeholder="Sua senha secreta"
-                  />
-                </div>
+                  {/* Consent check */}
+                  <div className="flex items-start gap-3">
+                    <input
+                      id="consent-check"
+                      type="checkbox"
+                      required
+                      checked={consentCheck}
+                      onChange={(e) => {
+                        setConsentCheck(e.target.checked);
+                        setLoginError("");
+                      }}
+                      className="w-4.5 h-4.5 rounded border-slate-700 bg-slate-950 text-indigo-600 mt-0.5 focus:ring-0 cursor-pointer"
+                    />
+                    <label htmlFor="consent-check" className="text-xs text-slate-400 leading-relaxed font-medium select-none cursor-pointer text-left">
+                      Consinto expressamente com o processamento do meu CPF e senha secreta para fins de consulta e abertura de requisições, afirmando estar em concordância com os <button type="button" onClick={() => setLgpdModalOpen(true)} className="text-indigo-400 font-bold underline hover:text-indigo-300">Termos de Governança de Dados da Prefeitura</button>.
+                    </label>
+                  </div>
 
-                {/* Consent check */}
-                <div className="flex items-start gap-3">
-                  <input
-                    id="consent-check"
-                    type="checkbox"
-                    required
-                    checked={consentCheck}
-                    onChange={(e) => {
-                      setConsentCheck(e.target.checked);
-                      setLoginError("");
-                    }}
-                    className="w-4.5 h-4.5 rounded border-slate-700 bg-slate-950 text-indigo-600 mt-0.5 focus:ring-0 cursor-pointer"
-                  />
-                  <label htmlFor="consent-check" className="text-xs text-slate-400 leading-relaxed font-medium select-none cursor-pointer text-left">
-                    Consinto expressamente com o processamento do meu CPF e senha secreta para fins de consulta e abertura de requisições, afirmando estar em concordância com os <button type="button" onClick={() => setLgpdModalOpen(true)} className="text-indigo-400 font-bold underline hover:text-indigo-300">Termos de Governança de Dados da Prefeitura</button>.
-                  </label>
-                </div>
+                  {loginError && (
+                    <p className="text-xs text-rose-400 font-bold bg-rose-950/40 p-3 rounded-xl border border-rose-900/30 text-left">
+                      ⚠️ {loginError}
+                    </p>
+                  )}
 
-                {loginError && (
-                  <p className="text-xs text-rose-400 font-bold bg-rose-950/40 p-3 rounded-xl border border-rose-900/30 text-left">
-                    ⚠️ {loginError}
-                  </p>
-                )}
-
-                <button
-                  type="submit"
-                  className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold text-xs uppercase tracking-widest py-4 px-6 rounded-2xl shadow-lg cursor-pointer flex items-center justify-center gap-2 transition-all shadow-indigo-600/20 hover:shadow-indigo-600/30 active:scale-[0.99]"
-                >
-                  <ShieldCheck className="w-4.5 h-4.5 text-indigo-200" />
-                  Entrar
-                </button>
-              </form>
+                  <button
+                    type="submit"
+                    className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold text-xs uppercase tracking-widest py-4 px-6 rounded-2xl shadow-lg cursor-pointer flex items-center justify-center gap-2 transition-all shadow-indigo-600/20 hover:shadow-indigo-600/30 active:scale-[0.99]"
+                  >
+                    <ShieldCheck className="w-4.5 h-4.5 text-indigo-200" />
+                    Entrar
+                  </button>
+                </form>
+              )}
 
               {/* Divider */}
               <div className="relative flex py-1 items-center">
@@ -3417,7 +3650,11 @@ export default function App() {
                     setForgotPasswordModalOpen(true);
                     setResetStep("cpf");
                     setResetCpf("");
+                    setActivationTokenInput("");
+                    setNewResetPassword("");
+                    setConfirmNewResetPassword("");
                     setResetError("");
+                    setResetInfo("");
                     setResetSuccess("");
                   }}
                   className="text-indigo-400 font-bold hover:text-indigo-300 underline cursor-pointer text-xs"
@@ -4046,7 +4283,7 @@ export default function App() {
           </div>
         )}
 
-        {/* Modal Esqueci minha Senha */}
+        {/* Modal Esqueci minha Senha / Ativação com Token Real */}
         {forgotPasswordModalOpen && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md overflow-y-auto">
             <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-md shadow-2xl p-6 sm:p-8 space-y-6 text-slate-300 relative text-left">
@@ -4054,15 +4291,17 @@ export default function App() {
                 <div>
                   <h3 className="text-sm font-black uppercase tracking-wider text-white flex items-center gap-2">
                     <Lock className="w-4 h-4 text-indigo-500" />
-                    Gestão de Serviços - Redefinição
+                    Recuperação e Ativação de Senha
                   </h3>
-                  <span className="text-[10px] text-slate-400 font-semibold uppercase">Autoatendimento de Segurança</span>
+                  <span className="text-[10px] text-slate-400 font-semibold uppercase">Autenticação Protegida no Servidor</span>
                 </div>
-                <button 
-                  type="button" 
+                <button
+                  type="button"
                   onClick={() => {
                     setForgotPasswordModalOpen(false);
-                    setShowSimulatedEmailMessage(false);
+                    setResetError("");
+                    setResetInfo("");
+                    setResetSuccess("");
                   }}
                   className="p-1 text-slate-400 hover:text-white transition-colors cursor-pointer"
                 >
@@ -4071,10 +4310,10 @@ export default function App() {
               </div>
 
               {resetStep === "cpf" && (
-                <form onSubmit={handleSearchUserForReset} className="space-y-4">
+                <form onSubmit={handleRequestActivationReset} className="space-y-4">
                   <div className="space-y-2">
                     <p className="text-xs text-slate-400 leading-relaxed font-medium">
-                      Insira o número do seu documento (CPF) cadastrado para localizarmos sua conta e enviarmos um e-mail com resposta para alteração segura de senha.
+                      Informe seu CPF para registrar uma solicitação de redefinição. A emissão de tokens de uso único é realizada com segurança no servidor pela administração municipal.
                     </p>
                     <label className="block text-[10px] font-extrabold uppercase text-slate-400 tracking-wider">
                       Seu CPF de Acesso
@@ -4085,8 +4324,7 @@ export default function App() {
                       value={resetCpf}
                       maxLength={14}
                       onChange={(e) => {
-                        const formatted = formatOnlyCPF(e.target.value);
-                        setResetCpf(formatted);
+                        setResetCpf(formatOnlyCPF(e.target.value));
                         setResetError("");
                       }}
                       className="w-full text-base font-semibold border border-slate-800 rounded-xl px-4 py-3 bg-slate-950 transition-all text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500"
@@ -4094,9 +4332,31 @@ export default function App() {
                     />
                   </div>
 
+                  {/* Orientação específica para o Administrador Mestre */}
+                  <div className="bg-indigo-950/30 border border-indigo-800/40 rounded-xl p-3.5 text-[11px] text-slate-300 space-y-1.5 leading-relaxed">
+                    <p className="font-bold text-indigo-300 uppercase text-[10px] tracking-wider">
+                      Acesso de Administrador Mestre
+                    </p>
+                    {adminAuthMode === "env" ? (
+                      <p>
+                        A senha de administrador está definida pela variável <strong>ADMIN_PASSWORD</strong> em <strong>Configurações → Secrets</strong>. Para alterar, atualize ou remova essa variável no painel do servidor.
+                      </p>
+                    ) : (
+                      <p>
+                        Você também pode entrar usando o botão <strong>Entrar com Conta Google</strong> (willianclima@gmail.com) e atualizar sua senha em <strong>Meu Perfil → Alterar Senha de Segurança</strong>.
+                      </p>
+                    )}
+                  </div>
+
                   {resetError && (
                     <p className="text-xs text-rose-400 font-bold bg-rose-950/40 p-3 rounded-xl border border-rose-900/30">
                       ⚠️ {resetError}
+                    </p>
+                  )}
+
+                  {resetInfo && (
+                    <p className="text-xs text-emerald-300 font-semibold bg-emerald-950/40 p-3 rounded-xl border border-emerald-800/40 leading-relaxed">
+                      ✅ {resetInfo}
                     </p>
                   )}
 
@@ -4108,101 +4368,58 @@ export default function App() {
                     {isSendingEmail ? (
                       <>
                         <div className="w-4 h-4 border-2 border-indigo-200 border-t-transparent rounded-full animate-spin" />
-                        Verificando e Disparando E-mail...
+                        Registrando Solicitação...
                       </>
                     ) : (
                       <>
-                        <Mail className="w-4 h-4" />
-                        Localizar e Enviar E-mail
+                        <ShieldCheck className="w-4 h-4" />
+                        Registrar Solicitação
                       </>
                     )}
                   </button>
-                </form>
-              )}
 
-              {resetStep === "otp" && (
-                <form onSubmit={handleVerifyOtpSubmit} className="space-y-4">
-                  <div className="space-y-2 text-xs">
-                    <p className="text-slate-400 leading-relaxed font-medium">
-                      Um código de autenticação SMTP de 6 dígitos foi gerado para <strong>{resetUser?.name}</strong> e disparado para o e-mail cadastrado <strong>{resetEmail}</strong>.
-                    </p>
-                  </div>
-
-                  {/* Simulação de E-mail de Resposta recebido */}
-                  {showSimulatedEmailMessage && (
-                    <div className="bg-amber-950/20 border border-amber-900/40 rounded-xl p-4 space-y-2 text-xs relative overflow-hidden animate-fade-in">
-                      <div className="absolute top-0 right-0 bg-amber-500 text-slate-950 font-black text-[7.5px] uppercase px-2 py-0.5 tracking-wider font-mono rounded-bl">
-                        E-MAIL DE RESPOSTA SMTP (SIMULAÇÃO)
-                      </div>
-                      <div className="space-y-1 text-[11px] text-slate-300 font-mono">
-                        <div><span className="text-amber-400 font-bold">De:</span> {smtpSettings?.senderAddress || "sistema@gestaodeservicos.com"}</div>
-                        <div><span className="text-amber-400 font-bold">Para:</span> {resetEmail}</div>
-                        <div><span className="text-amber-400 font-bold">Assunto:</span> Redefinição de Senha - Código de Segurança</div>
-                        <div className="border-t border-slate-800 my-2 pt-2 text-slate-300 leading-normal">
-                          Olá, <strong>{resetUser?.name}</strong>!<br /><br />
-                          Você solicitou a alteração de sua senha de segurança. Utilize o código de 6 dígitos abaixo para avançar:<br /><br />
-                          <div className="bg-slate-950 py-3 text-center rounded-lg border border-slate-800 tracking-widest text-lg font-black text-white select-all">
-                            {generatedOtp}
-                          </div>
-                          <br />
-                          Caso não tenha feito esta solicitação, desconsidere este e-mail por motivos de segurança da LGPD.
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="space-y-2">
-                    <label className="block text-[10px] font-extrabold uppercase text-slate-400 tracking-wider">
-                      Código de Verificação (6 dígitos)
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={resetOtp}
-                      maxLength={6}
-                      onChange={(e) => {
-                        setResetOtp(e.target.value.replace(/\D/g, ""));
-                        setResetError("");
-                      }}
-                      className="w-full text-center text-lg tracking-widest font-black border border-slate-800 rounded-xl px-4 py-2.5 bg-slate-950 transition-all text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500"
-                      placeholder="000000"
-                    />
-                  </div>
-
-                  {resetError && (
-                    <p className="text-xs text-rose-400 font-bold bg-rose-950/40 p-3 rounded-xl border border-rose-900/30">
-                      ⚠️ {resetError}
-                    </p>
-                  )}
-
-                  <div className="flex gap-3">
+                  <div className="pt-2 border-t border-slate-800 text-center">
                     <button
                       type="button"
-                      onClick={() => setResetStep("cpf")}
-                      className="w-1/3 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs uppercase py-3 px-4 rounded-xl transition-all text-center cursor-pointer"
+                      onClick={() => {
+                        setResetStep("token");
+                        setResetError("");
+                        setResetSuccess("");
+                      }}
+                      className="text-xs text-indigo-400 hover:text-indigo-300 font-bold underline cursor-pointer"
                     >
-                      Voltar
-                    </button>
-                    <button
-                      type="submit"
-                      className="w-2/3 bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold text-xs uppercase tracking-widest py-3.5 px-6 rounded-xl shadow-md cursor-pointer flex items-center justify-center gap-2 transition-all"
-                    >
-                      <CheckCircle className="w-4 h-4" />
-                      Validar Código
+                      Já tenho um token de ativação de 64 caracteres
                     </button>
                   </div>
                 </form>
               )}
 
-              {resetStep === "new_password" && (
-                <form onSubmit={handleSaveNewResetPassword} className="space-y-4">
+              {resetStep === "token" && (
+                <form onSubmit={handleRedeemActivationToken} className="space-y-4">
                   <div className="space-y-2 text-xs">
                     <p className="text-slate-400 leading-relaxed font-medium">
-                      Código validado! Defina sua nova senha secreta de acesso para o usuário <strong>{resetUser?.name}</strong>.
+                      Cole o token de ativação único (64 caracteres) gerado pela administração e escolha sua nova senha de acesso.
                     </p>
                   </div>
 
-                  <div className="space-y-4 text-left">
+                  <div className="space-y-3 text-left">
+                    <div className="space-y-1.5">
+                      <label className="block text-[10px] font-extrabold uppercase text-slate-400 tracking-wider">
+                        Token de Ativação (64 caracteres)
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={activationTokenInput}
+                        onChange={(e) => {
+                          setActivationTokenInput(e.target.value);
+                          setResetError("");
+                        }}
+                        className="w-full text-xs font-mono font-semibold border border-slate-800 rounded-xl px-4 py-3 bg-slate-950 transition-all text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500"
+                        placeholder="Cole aqui o token de 64 caracteres"
+                      />
+                    </div>
+
                     <div className="space-y-1.5">
                       <label className="block text-[10px] font-extrabold uppercase text-slate-400 tracking-wider">
                         Nova Senha
@@ -4210,13 +4427,14 @@ export default function App() {
                       <input
                         type="password"
                         required
+                        minLength={6}
                         value={newResetPassword}
                         onChange={(e) => {
                           setNewResetPassword(e.target.value);
                           setResetError("");
                         }}
                         className="w-full text-sm font-semibold border border-slate-800 rounded-xl px-4 py-3 bg-slate-950 transition-all text-white placeholder-slate-600 focus:outline-none focus:border-indigo-500"
-                        placeholder="Mínimo de 3 caracteres"
+                        placeholder="Mínimo de 6 caracteres"
                       />
                     </div>
 
@@ -4227,6 +4445,7 @@ export default function App() {
                       <input
                         type="password"
                         required
+                        minLength={6}
                         value={confirmNewResetPassword}
                         onChange={(e) => {
                           setConfirmNewResetPassword(e.target.value);
@@ -4251,13 +4470,26 @@ export default function App() {
                   )}
 
                   {!resetSuccess && (
-                    <button
-                      type="submit"
-                      className="w-full bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold text-xs uppercase tracking-widest py-3.5 px-6 rounded-xl shadow-md cursor-pointer flex items-center justify-center gap-2 transition-all"
-                    >
-                      <ShieldCheck className="w-4 h-4" />
-                      Salvar Nova Senha
-                    </button>
+                    <div className="flex gap-3">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetStep("cpf");
+                          setResetError("");
+                        }}
+                        className="w-1/3 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs uppercase py-3 px-4 rounded-xl transition-all text-center cursor-pointer"
+                      >
+                        Voltar
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={isRedeemingToken}
+                        className="w-2/3 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-extrabold text-xs uppercase tracking-widest py-3.5 px-6 rounded-xl shadow-md cursor-pointer flex items-center justify-center gap-2 transition-all"
+                      >
+                        <ShieldCheck className="w-4 h-4" />
+                        {isRedeemingToken ? "Salvando..." : "Salvar Nova Senha"}
+                      </button>
+                    </div>
                   )}
                 </form>
               )}
@@ -5636,56 +5868,15 @@ export default function App() {
                           </button>
                         </div>
 
-                        <form onSubmit={handleChangePasswordSubmit} className="space-y-4">
-                          {changePasswordError && (
-                            <div className="p-3.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 text-xs font-semibold rounded-xl leading-relaxed">
-                              ⚠️ {changePasswordError}
+                        {passwordStatus.loading ? (
+                          <div className="p-4 text-center text-xs text-slate-500 dark:text-slate-400 font-semibold">
+                            Verificando configuração de senha no servidor...
+                          </div>
+                        ) : passwordStatus.managedByEnv ? (
+                          <div className="space-y-3">
+                            <div className="p-3.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 text-xs font-semibold rounded-xl leading-relaxed">
+                              🔒 A senha do Administrador Mestre está fixada pelo segredo <strong>ADMIN_PASSWORD</strong> em <strong>Configurações → Secrets</strong> no servidor. Para alterá-la pelo sistema, atualize ou remova a variável <strong>ADMIN_PASSWORD</strong> nas configurações do servidor.
                             </div>
-                          )}
-
-                          {changePasswordSuccess && (
-                            <div className="p-3.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-400 text-xs font-bold rounded-xl leading-relaxed">
-                              🎉 {changePasswordSuccess}
-                            </div>
-                          )}
-
-                          <div>
-                            <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">Senha Atual *</label>
-                            <input
-                              type="password"
-                              required
-                              className="w-full text-sm border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 focus:outline-none focus:ring-2 focus:ring-slate-500/10 focus:border-slate-800 dark:focus:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-150 transition-all font-semibold"
-                              placeholder="Sua senha de segurança atual"
-                              value={currentPassword}
-                              onChange={(e) => setCurrentPassword(e.target.value)}
-                            />
-                          </div>
-
-                          <div>
-                            <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">Nova Senha *</label>
-                            <input
-                              type="password"
-                              required
-                              className="w-full text-sm border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 focus:outline-none focus:ring-2 focus:ring-slate-500/10 focus:border-slate-800 dark:focus:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-150 transition-all font-semibold"
-                              placeholder="Mínimo de 3 caracteres"
-                              value={newPassword}
-                              onChange={(e) => setNewPassword(e.target.value)}
-                            />
-                          </div>
-
-                          <div>
-                            <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">Confirmar Nova Senha *</label>
-                            <input
-                              type="password"
-                              required
-                              className="w-full text-sm border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 focus:outline-none focus:ring-2 focus:ring-slate-500/10 focus:border-slate-800 dark:focus:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-150 transition-all font-semibold"
-                              placeholder="Repita a nova senha"
-                              value={confirmNewPassword}
-                              onChange={(e) => setConfirmNewPassword(e.target.value)}
-                            />
-                          </div>
-
-                          <div className="pt-2 flex gap-3 text-xs shrink-0">
                             <button
                               type="button"
                               onClick={() => {
@@ -5693,20 +5884,94 @@ export default function App() {
                                 setChangePasswordError("");
                                 setChangePasswordSuccess("");
                               }}
-                              className="flex-1 bg-white border border-slate-200 dark:bg-slate-950 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-900 text-slate-700 dark:text-slate-300 font-bold py-3 rounded-xl transition-all shadow-sm cursor-pointer"
+                              className="w-full bg-white border border-slate-200 dark:bg-slate-950 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-900 text-slate-700 dark:text-slate-300 font-bold text-xs py-2.5 rounded-xl transition-all cursor-pointer"
                             >
-                              Cancelar
-                            </button>
-                            <button
-                              type="submit"
-                              disabled={!!changePasswordSuccess}
-                              className="flex-1 bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500 disabled:bg-slate-400 text-white font-bold py-3 rounded-xl shadow-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                            >
-                              <Lock className="w-4 h-4 text-emerald-400" />
-                              Gravar Nova Senha
+                              Fechar
                             </button>
                           </div>
-                        </form>
+                        ) : (
+                          <form onSubmit={handleChangePasswordSubmit} className="space-y-4">
+                            {!passwordStatus.hasPassword && (
+                              <div className="p-3 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-300 text-xs font-semibold rounded-xl leading-relaxed">
+                                Você entrou via Conta Google e ainda não possui senha para login direto por CPF. Defina uma senha abaixo:
+                              </div>
+                            )}
+
+                            {changePasswordError && (
+                              <div className="p-3.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-400 text-xs font-semibold rounded-xl leading-relaxed">
+                                ⚠️ {changePasswordError}
+                              </div>
+                            )}
+
+                            {changePasswordSuccess && (
+                              <div className="p-3.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-400 text-xs font-bold rounded-xl leading-relaxed">
+                                🎉 {changePasswordSuccess}
+                              </div>
+                            )}
+
+                            {passwordStatus.hasPassword && (
+                              <div>
+                                <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">Senha Atual *</label>
+                                <input
+                                  type="password"
+                                  required
+                                  className="w-full text-sm border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 focus:outline-none focus:ring-2 focus:ring-slate-500/10 focus:border-slate-800 dark:focus:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-150 transition-all font-semibold"
+                                  placeholder="Sua senha de segurança atual"
+                                  value={currentPassword}
+                                  onChange={(e) => setCurrentPassword(e.target.value)}
+                                />
+                              </div>
+                            )}
+
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">Nova Senha *</label>
+                              <input
+                                type="password"
+                                required
+                                minLength={6}
+                                className="w-full text-sm border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 focus:outline-none focus:ring-2 focus:ring-slate-500/10 focus:border-slate-800 dark:focus:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-150 transition-all font-semibold"
+                                placeholder="Mínimo de 6 caracteres"
+                                value={newPassword}
+                                onChange={(e) => setNewPassword(e.target.value)}
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-1.5">Confirmar Nova Senha *</label>
+                              <input
+                                type="password"
+                                required
+                                minLength={6}
+                                className="w-full text-sm border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2.5 focus:outline-none focus:ring-2 focus:ring-slate-500/10 focus:border-slate-800 dark:focus:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-150 transition-all font-semibold"
+                                placeholder="Repita a nova senha"
+                                value={confirmNewPassword}
+                                onChange={(e) => setConfirmNewPassword(e.target.value)}
+                              />
+                            </div>
+
+                            <div className="pt-2 flex gap-3 text-xs shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowPasswordSection(false);
+                                  setChangePasswordError("");
+                                  setChangePasswordSuccess("");
+                                }}
+                                className="flex-1 bg-white border border-slate-200 dark:bg-slate-950 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-900 text-slate-700 dark:text-slate-300 font-bold py-3 rounded-xl transition-all shadow-sm cursor-pointer"
+                              >
+                                Cancelar
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={isChangingPassword || !!changePasswordSuccess}
+                                className="flex-1 bg-slate-900 hover:bg-slate-800 dark:bg-indigo-600 dark:hover:bg-indigo-500 disabled:bg-slate-400 text-white font-bold py-3 rounded-xl shadow-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                              >
+                                <Lock className="w-4 h-4 text-emerald-400" />
+                                {isChangingPassword ? "Salvando..." : "Gravar Nova Senha"}
+                              </button>
+                            </div>
+                          </form>
+                        )}
                       </div>
                     )}
 
